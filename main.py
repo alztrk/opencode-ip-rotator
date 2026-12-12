@@ -1,0 +1,184 @@
+# /// script
+# dependencies = [
+#   "fastapi>=0.100.0",
+#   "uvicorn[standard]>=0.20.0",
+#   "pydantic>=2.0.0",
+#   "curl_cffi>=0.7.0",
+#   "jinja2>=3.0.0",
+#   "prometheus-client>=0.19.0",
+# ]
+# requires-python = ">=3.10"
+# ///
+
+"""OpenCode IP Rotator & Proxy Server — unified entry point.
+
+Run everything with a single command:
+
+    uv run --no-project main.py
+
+This starts, in one process:
+
+* the FastAPI proxy server (``server.py``) on ``$PORT`` (default ``8000``),
+* the Cloudflare WARP IP rotator — health checks, periodic rotation, and the
+  remote rotate HTTP endpoint on port 8001,
+* an OpenCode free-tier limit watchdog that automatically rotates your public
+  IP the moment it detects you've run into your OpenCode usage limit.
+
+OpenCode enforces its free tier per public IP. When upstream returns a
+``FreeUsageLimitError`` / HTTP 429, the proxy increments
+``metrics["rate_limited_requests"]``. The watchdog detects that increase and
+rotates via WARP so the next request arrives from a fresh IP with a fresh
+limit — effectively resetting your OpenCode limit automatically.
+"""
+
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+
+import uvicorn
+
+from server import app
+from rotator import (
+    rotate_warp,
+    get_public_ip,
+    load_proxy_list,
+    health_check_loop,
+    periodic_rotation_loop,
+    start_rotator_http_server,
+    _cleanup_warp,
+    CHECK_ENDPOINT,
+    CHECK_INTERVAL,
+    PERIODIC_ROTATION_INTERVAL,
+    INITIAL_RETRY_DELAY,
+    MAX_RETRIES,
+)
+from core.metrics import metrics
+
+log = logging.getLogger("opencode-ip-rotator")
+
+PORT = int(os.environ.get("PORT", "8000"))
+WATCHDOG_INTERVAL = float(os.environ.get("LIMIT_WATCHDOG_INTERVAL", "3"))
+
+_last_rate_limited = 0
+_limit_state_lock = threading.Lock()
+
+
+def _record_limit_baseline() -> None:
+    """Snapshot the rate-limit counter so only *new* limit hits trigger rotation."""
+    global _last_rate_limited
+    with _limit_state_lock:
+        _last_rate_limited = int(metrics.get("rate_limited_requests", 0))
+
+
+def check_opencode_limit_and_rotate() -> None:
+    """Rotate the IP when a new OpenCode free-tier limit is detected.
+
+    The proxy increments ``metrics["rate_limited_requests"]`` whenever the
+    upstream returns HTTP 429 / ``FreeUsageLimitError``. We detect the
+    increase and rotate via WARP so the next request arrives from a fresh IP
+    with a fresh OpenCode free limit.
+    """
+    global _last_rate_limited
+    with _limit_state_lock:
+        current = int(metrics.get("rate_limited_requests", 0))
+        if current <= _last_rate_limited:
+            return
+        _last_rate_limited = current
+
+    log.warning(
+        "OpenCode free-tier usage limit detected "
+        "(rate_limited_requests=%d). Rotating IP to reset limit...",
+        current,
+    )
+    try:
+        rotate_warp(reason="OpenCode free usage limit reached")
+    except Exception as exc:  # pragma: no cover - defensive
+        log.error("Automatic IP rotation on limit detection failed: %s", exc)
+
+
+def limit_watchdog(stop_event: threading.Event) -> None:
+    """Background loop: rotate the IP whenever the OpenCode limit is hit."""
+    _record_limit_baseline()
+    log.info(
+        "OpenCode limit watchdog started (interval=%.fs). IP rotates "
+        "automatically on free-tier limit.",
+        WATCHDOG_INTERVAL,
+    )
+    while not stop_event.is_set():
+        if stop_event.wait(WATCHDOG_INTERVAL):
+            break
+        check_opencode_limit_and_rotate()
+
+
+def run_proxy_server() -> None:
+    log.info("Starting FastAPI proxy server on 0.0.0.0:%d", PORT)
+    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="warning")
+
+
+def main() -> None:
+    load_proxy_list()
+    ip = get_public_ip()
+    log.info(
+        "Starting OpenCode IP Rotator & Proxy Server (initial public IP: %s)",
+        ip,
+    )
+
+    stop_event = threading.Event()
+
+    def _handle_signal(signum, frame):
+        log.warning("Received signal %s, shutting down...", signum)
+        stop_event.set()
+        _cleanup_warp()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    threads = [
+        threading.Thread(
+            target=health_check_loop,
+            args=(CHECK_ENDPOINT, CHECK_INTERVAL, INITIAL_RETRY_DELAY, MAX_RETRIES, stop_event),
+            daemon=True,
+            name="warp-health-check",
+        ),
+        threading.Thread(
+            target=periodic_rotation_loop,
+            args=(PERIODIC_ROTATION_INTERVAL, stop_event),
+            daemon=True,
+            name="warp-periodic-rotation",
+        ),
+        threading.Thread(
+            target=start_rotator_http_server,
+            daemon=True,
+            name="warp-rotator-http",
+        ),
+        threading.Thread(
+            target=limit_watchdog,
+            args=(stop_event,),
+            daemon=True,
+            name="opencode-limit-watchdog",
+        ),
+        threading.Thread(
+            target=run_proxy_server,
+            daemon=True,
+            name="fastapi-proxy",
+        ),
+    ]
+
+    for thread in threads:
+        thread.start()
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        log.info("Shutting down OpenCode IP Rotator & Proxy Server...")
+        stop_event.set()
+        _cleanup_warp()
+
+
+if __name__ == "__main__":
+    main()
