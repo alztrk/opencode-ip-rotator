@@ -17,6 +17,7 @@ A modular, lightweight proxy server for OpenCode's free inference tier. It handl
 - **Protocol & TLS Compatibility:** Injects required OpenCode session headers, environment markers, and matches OpenSSL TLS 1.2 ciphers expected by upstream Cloudflare gates.
 - **Dynamic Model Discovery:** Periodically checks OpenCode's catalog and automatically exposes all free models (including `big-pickle`) without manual configuration.
 - **IP Rotation & Proxy Pool:** Rotates egress IPs via Cloudflare WARP or through a custom proxy pool defined in `proxies.txt`.
+- **Automatic OpenCode Limit Reset:** Watches for OpenCode free-tier usage limits (HTTP 429 / `FreeUsageLimitError`) and rotates your public IP via WARP the moment one is hit, giving you a fresh IP and a fresh free limit automatically.
 - **Stream Safety:** Protects active SSE streaming sessions from IP rotation interruptions until generation completes.
 - **Web Dashboard & Metrics:** Real-time web UI at `/dashboard` displaying token counts, verified public IP, active connections, and SQLite history.
 
@@ -64,7 +65,32 @@ opencode-ip-rotator/
    docker compose down
    ```
 
-### Method 2: Local Native Run
+### Method 2: Local Native Run (single command)
+
+The quickest way to start everything (proxy server + WARP rotator + automatic
+OpenCode limit reset) is with `uv`:
+
+```bash
+uv run --no-project main.py
+```
+
+`main.py` is self-contained (it declares its dependencies inline), so no
+separate `pip install` or activated virtualenv is required. It starts:
+
+* the FastAPI proxy server on `http://127.0.0.1:8000`,
+* the Cloudflare WARP IP rotator (health checks, periodic rotation, remote
+  rotate endpoint on port 8001),
+* an **OpenCode free-tier limit watchdog** that automatically rotates your
+  public IP the moment it detects you've hit your OpenCode usage limit
+  (upstream HTTP 429 / `FreeUsageLimitError`). Because OpenCode limits its free
+  tier per public IP, a fresh WARP IP gives you a fresh limit — effectively
+  resetting your OpenCode limit automatically.
+
+Open the dashboard at `http://localhost:8000/dashboard`.
+
+Stop with `Ctrl+C`.
+
+### Method 3: Local Native Run (separate processes)
 
 1. Install dependencies:
    ```bash
