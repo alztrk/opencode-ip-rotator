@@ -51,6 +51,36 @@ class RateLimitClassificationTests(unittest.TestCase):
             category, _, _ = classify_upstream_429(FakeResponse(payload))
             self.assertEqual(category, "rate_limit")
 
+    def test_quota_codes_and_text_classify_as_quota(self):
+        # Mirrors upstream QUOTA_CODES / QUOTA_TEXT.
+        for payload in (
+            {"error": {"type": "insufficient_quota", "message": "x"}},
+            {"error": {"type": "RateLimitError", "message": "usage limit reached"}},
+            {"error": {"type": "BudgetLimitError", "message": "x"}},
+        ):
+            category, _, _ = classify_upstream_429(FakeResponse(payload))
+            self.assertEqual(category, "quota", payload)
+        # token_quota_exceeded is a throttle, not an account cap.
+        category, _, _ = classify_upstream_429(
+            FakeResponse({"error": {"type": "RateLimitError", "message": "token_quota_exceeded"}})
+        )
+        self.assertEqual(category, "rate_limit")
+
+    def test_unknown_4xx_preserves_status_instead_of_502(self):
+        from services.upstream import upstream_status_response
+
+        class Resp:
+            status_code = 400
+            headers = {}
+            text = "prompt is too long"
+            content = None
+
+            def json(self):
+                return {"error": {"type": "invalid_request_error", "message": "prompt is too long"}}
+
+        result = upstream_status_response(Resp(), "big-pickle")
+        self.assertEqual(result.status_code, 400)
+
     def test_retry_after_parsing_and_caps(self):
         from services.upstream import parse_retry_after
 

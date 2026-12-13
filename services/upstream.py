@@ -479,6 +479,7 @@ def _extract_error(value: Any, _depth: int = 0) -> Optional[Dict[str, Any]]:
                 "RateLimitError",
                 "GoUsageLimitError",
                 "BlackUsageLimitError",
+                "BudgetLimitError",
             }:
                 return value
         for item in value.values():
@@ -506,9 +507,16 @@ def classify_error(value: Any) -> Optional[str]:
     error_type = error.get("type")
     if error_type == "FreeTierError":
         return "free_tier"
-    if error_type == "FreeUsageLimitError":
+    # Quota-shaped caps (free daily limit, Go plan limits, budget limits):
+    # upstream's own classifier treats these as quota, not throttles.
+    if error_type in {
+        "FreeUsageLimitError",
+        "GoUsageLimitError",
+        "BlackUsageLimitError",
+        "BudgetLimitError",
+    }:
         return "free_usage_limit"
-    if error_type in {"RateLimitError", "GoUsageLimitError", "BlackUsageLimitError"}:
+    if error_type == "RateLimitError":
         return "rate_limit"
     return "error"
 
@@ -633,6 +641,44 @@ def parse_retry_after(value: Any) -> Optional[int]:
     return min(seconds, 24 * 3600)
 
 
+# Mirrors upstream client's QUOTA_CODES / QUOTA_TEXT (provider-error.ts):
+# account caps share the 429 status with throttles but are not throttles.
+_QUOTA_CODES = {
+    "insufficient_quota",
+    "usage_not_included",
+    "billing_error",
+    "gousagelimiterror",
+    "budgetlimiterror",
+    "freeusagelimiterror",
+    "creditlimitexceeded",
+    "blackusagelimiterror",
+    "freelimiterror",
+}
+_QUOTA_TEXT_RE = re.compile(
+    r"insufficient[-_\s]?(?:quota|balance)|quota[-_\s]?exceeded|budget exceeded|"
+    r"usage limit|limit exhausted|package has expired|plan does not yet include",
+    re.IGNORECASE,
+)
+
+
+def _is_quota_429(error_type: str, payload: object) -> bool:
+    if str(error_type).lower() in _QUOTA_CODES:
+        return True
+    try:
+        text = json.dumps(payload, default=str)
+    except (TypeError, ValueError):
+        return False
+    for match in _QUOTA_TEXT_RE.finditer(text):
+        frag = match.group(0).lower()
+        prefix = text[max(0, match.start() - 8): match.start()].lower()
+        if frag.startswith("quota") and prefix.endswith("token_"):
+            continue  # token_quota_exceeded is a per-minute throttle upstream
+        if frag.startswith("limit exhausted") and "rate" in prefix:
+            continue  # rate-limit exhausted is a throttle
+        return True
+    return False
+
+
 def classify_upstream_429(response) -> Tuple[str, Optional[int], object]:
     retry_seconds = parse_retry_after(response.headers.get("retry-after"))
     payload = response_payload(response)
@@ -643,10 +689,7 @@ def classify_upstream_429(response) -> Tuple[str, Optional[int], object]:
     if not isinstance(error, dict):
         error = {}
     error_type = str(error.get("type", "rate_limit"))
-    if error_type in {"FreeUsageLimitError", "GoUsageLimitError", "BlackUsageLimitError"}:
-        category = "quota"
-    else:
-        category = "rate_limit"
+    category = "quota" if _is_quota_429(error_type, payload) else "rate_limit"
     return category, retry_seconds, payload
 
 
@@ -1077,6 +1120,12 @@ def upstream_status_response(response, model_name: str) -> JSONResponse:
             response.status_code,
             error.message,
         )
+        if error.kind == "upstream_error":
+            # Unknown 4xx shapes (e.g. context-overflow "prompt is too long")
+            # must keep their real status: downstream clients classify by
+            # status+body, and a synthesized 502 turns deterministic
+            # rejections into retryable provider-internal errors.
+            return JSONResponse(status_code=response.status_code, content=payload)
         return upstream_error_response(error)
 
     return JSONResponse(status_code=response.status_code, content=payload)
