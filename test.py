@@ -1,13 +1,50 @@
 import json
 import os
+import sys
 import time
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
-PROXY_URL = os.environ.get("PROXY_URL", "http://127.0.0.1:8000")
+PROXY_URL = os.environ.get("PROXY_URL", "http://127.0.0.1:8000").rstrip("/")
+
+# Localized OS error text (e.g. Turkish WinError messages) may not be
+# encodable in the console code page; never crash while printing it.
+try:
+    sys.stdout.reconfigure(errors="replace")
+except Exception:
+    pass
 
 def log(msg, status="INFO"):
     print(f"[{status}] {msg}")
+
+def check_server_reachable():
+    """Fail fast with an actionable message if the proxy server isn't up.
+
+    Without this, a refused connection surfaces as a raw WinError 10061
+    on every endpoint and the run misleadingly ends with 'Completed!'.
+    """
+    log(f"Checking proxy server at {PROXY_URL} (GET /health)...")
+    try:
+        req = Request(f"{PROXY_URL}/health", headers={"User-Agent": "OpenCode-Tester/1.0"})
+        with urlopen(req, timeout=5) as resp:
+            if resp.status == 200:
+                log("Server is reachable.", "OK")
+                return True
+    except Exception as e:
+        log(f"FAILED to reach server at {PROXY_URL}: {e}", "ERROR")
+        print()
+        print("  The proxy server does not appear to be running. Start it first,")
+        print("  in a separate terminal, from the project root:")
+        print()
+        print("      python server.py")
+        print()
+        print("  Then re-run:  python test.py")
+        print()
+        print(f"  If the server listens elsewhere, point this script at it:")
+        print(f"      set PROXY_URL=http://127.0.0.1:<PORT>   (Windows cmd)")
+        print(f"      $env:PROXY_URL='http://127.0.0.1:<PORT>' (PowerShell)")
+        print()
+    return False
 
 def test_models_endpoint():
     log("Testing GET /v1/models (Dynamic Model Discovery)...")
@@ -152,19 +189,32 @@ def main():
     print("=" * 60)
     print("    OpenCode IP Rotator & Proxy Integration Test (test.py)")
     print("=" * 60)
-    
+
+    if not check_server_reachable():
+        print("=" * 60)
+        print(" Aborted: proxy server unreachable (see hint above).")
+        print("=" * 60)
+        sys.exit(1)
+
     models = test_models_endpoint()
     metrics_ok = test_metrics_endpoint()
-    
+
+    results = [bool(models), bool(metrics_ok)]
     if models:
-        test_completion_request(models[0])
-        test_streaming_completion(models[0])
-        test_messages_endpoint(models[0])
-        test_responses_endpoint(models[0])
-    
+        results.append(test_completion_request(models[0]))
+        results.append(test_streaming_completion(models[0]))
+        results.append(test_messages_endpoint(models[0]))
+        results.append(test_responses_endpoint(models[0]))
+
     print("=" * 60)
-    print(" All Diagnostic Tests Completed!")
-    print("=" * 60)
+    if all(results):
+        print(" All Diagnostic Tests Completed! (all passed)")
+        print("=" * 60)
+    else:
+        passed = sum(1 for r in results if r)
+        print(f" Completed with failures: {passed}/{len(results)} checks passed.")
+        print("=" * 60)
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

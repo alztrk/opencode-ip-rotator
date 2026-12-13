@@ -64,7 +64,10 @@ class HeaderTests(unittest.TestCase):
         headers = free_tier.opencode_free_headers("not-a-session")
         self.assertTrue(free_tier.is_valid_session_id(headers["x-opencode-session"]))
 
-    def test_project_id_is_optional(self):
+    def test_project_id_defaults_to_global(self):
+        # Upstream v2 sends x-opencode-project on every request.
+        headers = free_tier.opencode_free_headers()
+        self.assertEqual(headers["x-opencode-project"], "global")
         headers = free_tier.opencode_free_headers(project_id="project-1")
         self.assertEqual(headers["x-opencode-project"], "project-1")
 
@@ -91,7 +94,12 @@ class ChatShapeTests(unittest.TestCase):
 
         content = body["messages"][0]["content"]
         self.assertTrue(
-            content.startswith("<env>\n  Working directory: /workspace\n</env>")
+            content.startswith(
+                "<env>\n  Working directory: /workspace\n"
+                "  Workspace root folder: /workspace\n"
+                "  Is directory a git repo: false\n"
+                "  Platform: linux\n</env>"
+            )
         )
         self.assertTrue(content.endswith("You are helpful."))
         self.assertTrue(body["stream"])
@@ -125,7 +133,7 @@ class ChatShapeTests(unittest.TestCase):
         names = [
             tool.get("function", {}).get("name") for tool in body["tools"]
         ]
-        self.assertEqual(names, ["bash", "read"])
+        self.assertEqual(names, ["bash", "glob", "grep", "read"])
         self.assertEqual(body["tool_choice"], "auto")
 
     def test_existing_read_tool_is_not_duplicated(self):
@@ -139,7 +147,9 @@ class ChatShapeTests(unittest.TestCase):
         names = [
             tool.get("function", {}).get("name") for tool in body["tools"]
         ]
-        self.assertEqual(names, ["read"])
+        self.assertEqual(names.count("read"), 1)
+        # The upstream gate requires the full bash/glob/grep/read quartet.
+        self.assertEqual(set(names), {"bash", "glob", "grep", "read"})
 
     def test_real_workspace_is_used_without_compatibility_note(self):
         body = {"messages": [{"role": "system", "content": "prompt"}]}
@@ -149,7 +159,8 @@ class ChatShapeTests(unittest.TestCase):
         content = body["messages"][0]["content"]
         self.assertTrue(
             content.startswith(
-                "<env>\n  Working directory: /workspace/repository\n</env>"
+                "<env>\n  Working directory: /workspace/repository\n"
+                "  Workspace root folder: /workspace/repository\n"
             )
         )
         self.assertNotIn("compatibility marker", content)
@@ -158,7 +169,12 @@ class ChatShapeTests(unittest.TestCase):
         body = {"messages": [{"role": "system", "content": "prompt"}]}
         free_tier.apply_free_request_shape(body, "chat", workspace="relative/path")
         content = body["messages"][0]["content"]
-        self.assertTrue(content.startswith("<env>\n  Working directory: /workspace\n</env>"))
+        self.assertTrue(
+            content.startswith(
+                "<env>\n  Working directory: /workspace\n"
+                "  Workspace root folder: /workspace\n"
+            )
+        )
         self.assertIn("compatibility marker", content)
 
 
@@ -169,8 +185,10 @@ class OtherEndpointShapeTests(unittest.TestCase):
         self.assertTrue(body["system"].startswith("<env>"))
         self.assertTrue(body["system"].endswith("Anthropic prompt"))
         self.assertTrue(body["stream"])
-        self.assertEqual(body["tools"][0]["name"], "read")
-        self.assertIn("input_schema", body["tools"][0])
+        read_tools = [t for t in body["tools"] if t["name"] == "read"]
+        self.assertEqual(len(read_tools), 1)
+        self.assertIn("input_schema", read_tools[0])
+        self.assertEqual({t["name"] for t in body["tools"]}, {"bash", "glob", "grep", "read"})
         self.assertEqual(body["tool_choice"], {"type": "none"})
 
     def test_anthropic_list_system_gets_a_leading_env_block(self):
@@ -185,7 +203,7 @@ class OtherEndpointShapeTests(unittest.TestCase):
         free_tier.apply_free_request_shape(body, "responses")
         self.assertTrue(body["instructions"].startswith("<env>"))
         self.assertTrue(body["stream"])
-        self.assertEqual(body["tools"][0]["name"], "read")
+        self.assertEqual({t["name"] for t in body["tools"]}, {"bash", "glob", "grep", "read"})
         self.assertEqual(body["tool_choice"], "none")
 
 
