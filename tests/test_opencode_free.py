@@ -64,6 +64,22 @@ class HeaderTests(unittest.TestCase):
         headers = free_tier.opencode_free_headers("not-a-session")
         self.assertTrue(free_tier.is_valid_session_id(headers["x-opencode-session"]))
 
+    def test_affinity_and_parent_headers_match_upstream_v2(self):
+        own = free_tier.generate_session_id("own", 1_700_000_000_000)
+        root = free_tier.generate_session_id("root", 1_700_000_000_000)
+        parent = free_tier.generate_session_id("parent", 1_700_000_000_000)
+        headers = free_tier.opencode_free_headers(own, affinity_id=root, parent_id=parent)
+        self.assertEqual(headers["x-opencode-session-id"], own)
+        self.assertEqual(headers["x-opencode-session"], root)
+        self.assertEqual(headers["x-session-affinity"], root)
+        self.assertEqual(headers["x-session-id"], root)
+        self.assertEqual(headers["x-opencode-parent-session-id"], parent)
+        self.assertEqual(headers["x-parent-session-id"], parent)
+        # Invalid parent ids are dropped, affinity falls back to own id.
+        headers = free_tier.opencode_free_headers(own, affinity_id="bad", parent_id="bad")
+        self.assertEqual(headers["x-opencode-session"], own)
+        self.assertNotIn("x-opencode-parent-session-id", headers)
+
     def test_project_id_defaults_to_global(self):
         # Upstream v2 sends x-opencode-project on every request.
         headers = free_tier.opencode_free_headers()
@@ -93,13 +109,15 @@ class ChatShapeTests(unittest.TestCase):
         free_tier.apply_free_request_shape(body, "chat")
 
         content = body["messages"][0]["content"]
-        self.assertTrue(
-            content.startswith(
-                "<env>\n  Working directory: /workspace\n"
-                "  Workspace root folder: /workspace\n"
-                "  Is directory a git repo: false\n"
-                "  Platform: linux\n</env>"
-            )
+        self.assertTrue(content.startswith("Today's date: "))
+        self.assertIn("Here is some useful information about the environment you are running in:", content)
+        self.assertIn(
+            "<env>\n  Working directory: /workspace\n"
+            "  Workspace root folder: /workspace\n"
+            "  Is directory a git repo: no\n"
+            "  Platform: linux\n"
+            "  Prefer /tmp over generic system temporary directories",
+            content,
         )
         self.assertTrue(content.endswith("You are helpful."))
         self.assertTrue(body["stream"])
@@ -157,11 +175,10 @@ class ChatShapeTests(unittest.TestCase):
             body, "chat", workspace="/workspace/repository"
         )
         content = body["messages"][0]["content"]
-        self.assertTrue(
-            content.startswith(
-                "<env>\n  Working directory: /workspace/repository\n"
-                "  Workspace root folder: /workspace/repository\n"
-            )
+        self.assertIn(
+            "<env>\n  Working directory: /workspace/repository\n"
+            "  Workspace root folder: /workspace/repository\n",
+            content,
         )
         self.assertNotIn("compatibility marker", content)
 
@@ -169,11 +186,12 @@ class ChatShapeTests(unittest.TestCase):
         body = {"messages": [{"role": "system", "content": "prompt"}]}
         free_tier.apply_free_request_shape(body, "chat", workspace="relative/path")
         content = body["messages"][0]["content"]
-        self.assertTrue(
-            content.startswith(
-                "<env>\n  Working directory: /workspace\n"
-                "  Workspace root folder: /workspace\n"
-            )
+        self.assertIn(
+            "<env>\n  Working directory: /workspace\n"
+            "  Workspace root folder: /workspace\n"
+            "  Is directory a git repo: no\n"
+            "  Platform: linux\n",
+            content,
         )
         self.assertIn("compatibility marker", content)
 
@@ -182,7 +200,8 @@ class OtherEndpointShapeTests(unittest.TestCase):
     def test_anthropic_shape_prefixes_system_and_adds_read_tool(self):
         body = {"system": "Anthropic prompt", "stream": False}
         free_tier.apply_free_request_shape(body, "messages")
-        self.assertTrue(body["system"].startswith("<env>"))
+        self.assertTrue(body["system"].startswith("Today's date: "))
+        self.assertIn("<env>", body["system"])
         self.assertTrue(body["system"].endswith("Anthropic prompt"))
         self.assertTrue(body["stream"])
         read_tools = [t for t in body["tools"] if t["name"] == "read"]
@@ -201,7 +220,8 @@ class OtherEndpointShapeTests(unittest.TestCase):
     def test_responses_shape_uses_instructions_and_top_level_tools(self):
         body = {"instructions": "Responses prompt", "stream": False}
         free_tier.apply_free_request_shape(body, "responses")
-        self.assertTrue(body["instructions"].startswith("<env>"))
+        self.assertTrue(body["instructions"].startswith("Today's date: "))
+        self.assertIn("<env>", body["instructions"])
         self.assertTrue(body["stream"])
         self.assertEqual({t["name"] for t in body["tools"]}, {"bash", "glob", "grep", "read"})
         self.assertEqual(body["tool_choice"], "none")

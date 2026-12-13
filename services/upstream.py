@@ -121,23 +121,43 @@ def generate_session_id(seed: str = "", timestamp_ms: Optional[int] = None) -> s
 def opencode_free_headers(
     session_id: Optional[str] = None,
     project_id: Optional[str] = None,
+    affinity_id: Optional[str] = None,
+    parent_id: Optional[str] = None,
 ) -> Dict[str, str]:
+    """Headers matching upstream v2 (model-request.ts:501-511).
+
+    session_id is this request's own session; affinity_id is the root
+    session shared by child/forked sessions (defaults to session_id);
+    parent_id, when present, is sent as both parent-session headers.
+    """
     session_id = session_id if is_valid_session_id(session_id) else generate_session_id()
+    affinity_id = affinity_id if is_valid_session_id(affinity_id) else session_id
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
         "Authorization": "Bearer public",
         "User-Agent": opencode_user_agent(),
         "x-opencode-client": OPENCODE_CLIENT_NAME,
-        "x-opencode-session": session_id,
+        "x-opencode-session": affinity_id,
         "x-opencode-session-id": session_id,
-        "x-session-affinity": session_id,
-        "x-session-id": session_id,
+        "x-session-affinity": affinity_id,
+        "x-session-id": affinity_id,
     }
+    if is_valid_session_id(parent_id):
+        headers["x-opencode-parent-session-id"] = parent_id
+        headers["x-parent-session-id"] = parent_id
     # Upstream v2 sends x-opencode-project on every request; default to
     # "global" (the value real clients use outside a project) when absent.
     headers["x-opencode-project"] = project_id or "global"
     return headers
+
+
+def _valid_header_id(headers: Any, names) -> Optional[str]:
+    for key in names:
+        value = headers.get(key)
+        if is_valid_session_id(value):
+            return value
+    return None
 
 
 def session_id_from_headers(headers: Any) -> Optional[str]:
@@ -154,14 +174,23 @@ def session_id_from_headers(headers: Any) -> Optional[str]:
 
 
 def build_upstream_headers(raw_request: Request, endpoint: str) -> Dict[str, str]:
-    session_id = session_id_from_headers(raw_request.headers)
-    project_id = raw_request.headers.get("x-opencode-project")
-    headers = opencode_free_headers(session_id, project_id)
+    # v2 semantics: session-id = own session, session/affinity = root
+    # session shared by children, parent-session-id = parent session.
+    own_session = _valid_header_id(raw_request.headers, ("x-opencode-session-id",))
+    affinity = _valid_header_id(
+        raw_request.headers, ("x-opencode-session", "x-session-affinity", "x-session-id")
+    )
+    parent = _valid_header_id(
+        raw_request.headers, ("x-opencode-parent-session-id", "x-parent-session-id")
+    )
+    if own_session is None:
+        own_session = affinity or session_id_from_headers(raw_request.headers)
+    headers = opencode_free_headers(own_session, None, affinity_id=affinity, parent_id=parent)
 
     # Do NOT blanket-copy client x-opencode-*/x-session-* headers: that let
     # arbitrary/invalid session ids and auth-like headers reach upstream.
-    # The locally generated session headers above are authoritative; only
-    # the project id is honored from the client.
+    # Only validated session/affinity/parent ids and the project id are
+    # honored from the client (see above).
     client_project = raw_request.headers.get("x-opencode-project")
     if client_project and "\n" not in client_project and "\r" not in client_project:
         headers["x-opencode-project"] = client_project
@@ -203,26 +232,52 @@ def _platform_name(is_real: bool) -> str:
     return "linux"
 
 
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _today_string() -> str:
+    """JS Date.toDateString()-shaped date, locale-independent (e.g. 'Sun Dec 13 2026')."""
+    import datetime
+
+    today = datetime.date.today()
+    return f"{_WEEKDAYS[today.weekday()]} {_MONTHS[today.month - 1]} {today.day:02d} {today.year}"
+
+
 def _env_block(workspace: Optional[str]) -> Tuple[str, bool]:
+    """Match upstream v2 instruction rendering (instructions/builtins.ts):
+    today's-date line, intro line, then the <env> box with 5 lines.
+    """
     path, is_real = _workspace_path(workspace)
     if path == "/workspace":
         # Compatibility placeholder, not a real workspace on this host.
         is_real = False
     is_git = bool(is_real and os.path.isdir(os.path.join(path, ".git")))
-    git_value = "true" if is_git else "false"
+    git_value = "yes" if is_git else "no"
+    if is_real:
+        import tempfile
+
+        tmp_path = tempfile.gettempdir()
+    else:
+        tmp_path = "/tmp"
     block = (
+        f"Today's date: {_today_string()}\n"
+        "Here is some useful information about the environment you are running in:\n"
         f"{ENV_PREFIX}{path}\n"
         f"  Workspace root folder: {path}\n"
         f"  Is directory a git repo: {git_value}\n"
-        f"  Platform: {_platform_name(is_real)}{ENV_SUFFIX}"
+        f"  Platform: {_platform_name(is_real)}\n"
+        f"  Prefer {tmp_path} over generic system temporary directories such as /tmp; "
+        f"it is pre-created and approved for external access.{ENV_SUFFIX}"
     )
     return block, is_real
 
 
 def _env_present(content: str) -> bool:
-    if not content.startswith("<env>"):
+    start = content.find("<env>")
+    if start < 0:
         return False
-    first, separator, _ = content.partition("</env>")
+    first, separator, _ = content[start:].partition("</env>")
     return bool(separator) and "Working directory:" in first
 
 
@@ -242,10 +297,30 @@ def _prefix_env(content: str, workspace: Optional[str]) -> str:
 REQUIRED_TOOL_NAMES = ("bash", "glob", "grep", "read")
 
 _TOOL_PROPERTIES: Dict[str, Dict[str, Any]] = {
-    "bash": {"command": {"type": "string"}},
-    "glob": {"pattern": {"type": "string"}},
-    "grep": {"pattern": {"type": "string"}},
-    "read": {"path": {"type": "string"}},
+    "bash": {
+        "command": {"type": "string"},
+        "description": {"type": "string"},
+        "timeout": {"type": "number"},
+        "workdir": {"type": "string"},
+    },
+    "glob": {"pattern": {"type": "string"}, "path": {"type": "string"}},
+    "grep": {
+        "pattern": {"type": "string"},
+        "path": {"type": "string"},
+        "include": {"type": "string"},
+    },
+    "read": {
+        "path": {"type": "string"},
+        "offset": {"type": "number"},
+        "limit": {"type": "number"},
+    },
+}
+
+_TOOL_REQUIRED: Dict[str, List[str]] = {
+    "bash": ["command"],
+    "glob": ["pattern"],
+    "grep": ["pattern"],
+    "read": ["path"],
 }
 
 
@@ -258,6 +333,7 @@ def _make_tool_chat(name: str) -> Dict[str, Any]:
             "parameters": {
                 "type": "object",
                 "properties": _TOOL_PROPERTIES[name],
+                "required": _TOOL_REQUIRED[name],
             },
         },
     }
@@ -271,6 +347,7 @@ def _make_tool_responses(name: str) -> Dict[str, Any]:
         "parameters": {
             "type": "object",
             "properties": _TOOL_PROPERTIES[name],
+            "required": _TOOL_REQUIRED[name],
         },
     }
 
@@ -282,6 +359,7 @@ def _make_tool_anthropic(name: str) -> Dict[str, Any]:
         "input_schema": {
             "type": "object",
             "properties": _TOOL_PROPERTIES[name],
+            "required": _TOOL_REQUIRED[name],
         },
     }
 
