@@ -813,9 +813,28 @@ def _accumulate_chat_chunk(payload: Dict[str, Any], state: Dict[str, Any]) -> No
         if isinstance(content, str):
             # List-append + join at the end (string += is O(n^2) on long outputs)
             state.setdefault("content_parts", []).append(content)
+        elif isinstance(content, list):
+            # Some OpenAI-compatible gateways stream content as parts.
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    state.setdefault("content_parts", []).append(part["text"])
         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
         if isinstance(reasoning, str):
             state.setdefault("reasoning_parts", []).append(reasoning)
+        # OpenRouter-style reasoning_details: collect visible text into
+        # reasoning_content and preserve the raw details (incl. encrypted).
+        details = delta.get("reasoning_details")
+        if isinstance(details, list):
+            for detail in details:
+                if not isinstance(detail, dict):
+                    continue
+                state.setdefault("reasoning_details", []).append(detail)
+                detail_text = detail.get("text")
+                if isinstance(detail_text, str):
+                    state.setdefault("reasoning_parts", []).append(detail_text)
+        refusal = delta.get("refusal")
+        if isinstance(refusal, str):
+            state.setdefault("refusal_parts", []).append(refusal)
 
         tool_calls = delta.get("tool_calls")
         if isinstance(tool_calls, list):
@@ -870,6 +889,11 @@ def collect_chat_completion(response, fallback_model: str) -> Dict[str, Any]:
     message: Dict[str, Any] = {"role": "assistant", "content": assembled_content}
     if assembled_reasoning:
         message["reasoning_content"] = assembled_reasoning
+    if state.get("reasoning_details"):
+        message["reasoning_details"] = state["reasoning_details"]
+    assembled_refusal = "".join(state.get("refusal_parts", []))
+    if assembled_refusal:
+        message["refusal"] = assembled_refusal
     if state["tool_calls"]:
         message["tool_calls"] = [state["tool_calls"][i] for i in sorted(state["tool_calls"])]
 
@@ -937,6 +961,14 @@ def _accumulate_anthropic_event(payload: Dict[str, Any], state: Dict[str, Any]) 
             state.setdefault("thinking_parts", {}).setdefault(index, []).append(delta.get("thinking", ""))
         elif delta_type == "signature_delta":
             state.setdefault("signature_parts", {}).setdefault(index, []).append(delta.get("signature", ""))
+        elif delta_type == "citations_delta":
+            citation = delta.get("citation")
+            if citation is not None:
+                citations = block.get("citations")
+                if not isinstance(citations, list):
+                    citations = []
+                    block["citations"] = citations
+                citations.append(citation)
     elif event_type == "content_block_stop":
         index = payload.get("index", 0)
         block = state["blocks"].get(index)

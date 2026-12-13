@@ -302,6 +302,45 @@ class StreamAggregationTests(unittest.TestCase):
             message["tool_calls"][0]["function"]["arguments"], "{\"path\":\"a.txt\"}"
         )
 
+    def test_chat_stream_collects_reasoning_details_refusal_and_parts(self):
+        response = FakeResponse(
+            [
+                sse({"choices": [{"delta": {"content": [{"type": "text", "text": "Hi"}]}}]}),
+                sse({"choices": [{"delta": {"reasoning_details": [
+                    {"type": "reasoning.text", "text": "thinking...", "index": 0},
+                    {"type": "reasoning.encrypted", "data": "gAAA"},
+                ]}}]}),
+                sse({"choices": [{"delta": {"refusal": "No."}, "finish_reason": "stop"}]}),
+            ]
+        )
+        result = free_tier.collect_chat_completion(response, "big-pickle")
+        message = result["choices"][0]["message"]
+        self.assertEqual(message["content"], "Hi")
+        self.assertEqual(message["reasoning_content"], "thinking...")
+        self.assertEqual(len(message["reasoning_details"]), 2)
+        self.assertEqual(message["refusal"], "No.")
+
+    def test_anthropic_stream_collects_citations(self):
+        response = FakeResponse(
+            [
+                sse({"type": "message_start", "message": {
+                    "id": "msg_1", "model": "big-pickle", "role": "assistant",
+                    "content": [], "usage": {"input_tokens": 4},
+                }}),
+                sse({"type": "content_block_start", "index": 0,
+                     "content_block": {"type": "text", "text": ""}}),
+                sse({"type": "content_block_delta", "index": 0,
+                     "delta": {"type": "text_delta", "text": "Hi"}}),
+                sse({"type": "content_block_delta", "index": 0,
+                     "delta": {"type": "citations_delta", "citation": {"type": "char_location", "cited_text": "x"}}}),
+                sse({"type": "content_block_stop", "index": 0}),
+                sse({"type": "message_stop"}),
+            ]
+        )
+        result = free_tier.collect_anthropic_message(response, "big-pickle")
+        self.assertEqual(result["content"][0]["text"], "Hi")
+        self.assertEqual(len(result["content"][0]["citations"]), 1)
+
     def test_error_inside_stream_raises(self):
         response = FakeResponse(
             [
