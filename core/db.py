@@ -70,6 +70,14 @@ def init_db() -> None:
     )
     db_execute(
         """
+        CREATE TABLE IF NOT EXISTS active_flow_leases (
+            id TEXT PRIMARY KEY,
+            expires_at REAL NOT NULL
+        )
+        """
+    )
+    db_execute(
+        """
         CREATE TABLE IF NOT EXISTS model_usage (
             model_name TEXT PRIMARY KEY,
             requests INTEGER DEFAULT 0,
@@ -81,6 +89,33 @@ def init_db() -> None:
         """
     )
     log.info("Database initialized at %s", METRICS_DB_PATH)
+
+
+def acquire_flow_lease(lease_id: str, ttl_seconds: float) -> bool:
+    """Register an in-flight streaming flow so the rotator defers rotation.
+
+    Also used as renewal (INSERT OR REPLACE refreshes expires_at).
+    Returns False if the lease could not be recorded.
+    """
+    try:
+        db_execute(
+            "INSERT OR REPLACE INTO active_flow_leases (id, expires_at) VALUES (?, ?)",
+            (lease_id, time.time() + ttl_seconds),
+        )
+        return True
+    except Exception as exc:
+        log.warning("Failed to acquire flow lease: %s", exc)
+        return False
+
+
+def release_flow_lease(lease_id: str) -> bool:
+    """Remove a flow lease when its stream finishes."""
+    try:
+        db_execute("DELETE FROM active_flow_leases WHERE id = ?", (lease_id,))
+        return True
+    except Exception as exc:
+        log.warning("Failed to release flow lease: %s", exc)
+        return False
 
 
 def record_ip(ip: str, country: str = "", city: str = "", flag: str = "") -> None:
