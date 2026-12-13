@@ -294,9 +294,17 @@ def _prefix_env(content: str, workspace: Optional[str]) -> str:
 
 # Upstream free-tier gate (measured Sep-Oct 2026) requires the request's
 # tools list to contain all of bash/glob/grep/read; fewer -> 403 FreeTierError.
-REQUIRED_TOOL_NAMES = ("bash", "glob", "grep", "read")
+# v2 clients renamed bash -> shell, so guarantee "shell" too (harmless extra
+# when the gate is the v1 set, required when it tracks the v2 name).
+REQUIRED_TOOL_NAMES = ("bash", "shell", "glob", "grep", "read")
 
 _TOOL_PROPERTIES: Dict[str, Dict[str, Any]] = {
+    "shell": {
+        "command": {"type": "string"},
+        "description": {"type": "string"},
+        "timeout": {"type": "number"},
+        "workdir": {"type": "string"},
+    },
     "bash": {
         "command": {"type": "string"},
         "description": {"type": "string"},
@@ -318,6 +326,7 @@ _TOOL_PROPERTIES: Dict[str, Dict[str, Any]] = {
 
 _TOOL_REQUIRED: Dict[str, List[str]] = {
     "bash": ["command"],
+    "shell": ["command"],
     "glob": ["pattern"],
     "grep": ["pattern"],
     "read": ["path"],

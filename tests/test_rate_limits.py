@@ -132,7 +132,7 @@ class RateLimitClassificationTests(unittest.TestCase):
         body = {"messages": [{"role": "user", "content": "hi"}]}
         free_tier.apply_free_request_shape(body, "chat")
         names = {t["function"]["name"] for t in body["tools"]}
-        self.assertEqual(names, {"bash", "glob", "grep", "read"})
+        self.assertEqual(names, {"bash", "shell", "glob", "grep", "read"})
 
     def test_missing_lease_table_does_not_block_rotation(self):
         # DBs created before active_flow_leases existed have no such table;

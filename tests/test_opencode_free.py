@@ -151,7 +151,7 @@ class ChatShapeTests(unittest.TestCase):
         names = [
             tool.get("function", {}).get("name") for tool in body["tools"]
         ]
-        self.assertEqual(names, ["bash", "glob", "grep", "read"])
+        self.assertEqual(names, ["bash", "shell", "glob", "grep", "read"])
         self.assertEqual(body["tool_choice"], "auto")
 
     def test_existing_read_tool_is_not_duplicated(self):
@@ -167,7 +167,7 @@ class ChatShapeTests(unittest.TestCase):
         ]
         self.assertEqual(names.count("read"), 1)
         # The upstream gate requires the full bash/glob/grep/read quartet.
-        self.assertEqual(set(names), {"bash", "glob", "grep", "read"})
+        self.assertEqual(set(names), {"bash", "shell", "glob", "grep", "read"})
 
     def test_real_workspace_is_used_without_compatibility_note(self):
         body = {"messages": [{"role": "system", "content": "prompt"}]}
@@ -207,7 +207,7 @@ class OtherEndpointShapeTests(unittest.TestCase):
         read_tools = [t for t in body["tools"] if t["name"] == "read"]
         self.assertEqual(len(read_tools), 1)
         self.assertIn("input_schema", read_tools[0])
-        self.assertEqual({t["name"] for t in body["tools"]}, {"bash", "glob", "grep", "read"})
+        self.assertEqual({t["name"] for t in body["tools"]}, {"bash", "shell", "glob", "grep", "read"})
         self.assertEqual(body["tool_choice"], {"type": "none"})
 
     def test_anthropic_list_system_gets_a_leading_env_block(self):
@@ -223,7 +223,7 @@ class OtherEndpointShapeTests(unittest.TestCase):
         self.assertTrue(body["instructions"].startswith("Today's date: "))
         self.assertIn("<env>", body["instructions"])
         self.assertTrue(body["stream"])
-        self.assertEqual({t["name"] for t in body["tools"]}, {"bash", "glob", "grep", "read"})
+        self.assertEqual({t["name"] for t in body["tools"]}, {"bash", "shell", "glob", "grep", "read"})
         self.assertEqual(body["tool_choice"], "none")
 
 
