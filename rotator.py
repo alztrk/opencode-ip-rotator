@@ -33,25 +33,38 @@ PROXY_LIST_ENV = os.environ.get("PROXY_LIST", "").strip()
 _proxy_pool: List[str] = []
 _proxy_index = 0
 _proxy_lock = threading.Lock()
-_last_proxy_mtime: float = 0.0
+_last_proxy_mtimes: Dict[Path, float] = {}
+_proxy_list_loaded = False
 
 def load_proxy_list(force: bool = False) -> None:
     """Load proxy list from file and environment variable with hot-reloading."""
-    global _proxy_pool, _proxy_index, _last_proxy_mtime
+    global _proxy_pool, _proxy_index, _last_proxy_mtimes, _proxy_list_loaded
     with _proxy_lock:
-        lines = []
         files_to_check = [Path(PROXY_LIST_FILE)]
         root_file = Path(__file__).resolve().parent / "proxies.txt"
         if root_file != files_to_check[0] and root_file.exists():
             files_to_check.append(root_file)
 
+        # Per-file mtime tracking (a single shared mtime missed the second
+        # file's changes and never cached when the pool was empty).
+        changed = force or not _proxy_list_loaded
+        current_mtimes: Dict[Path, float] = {}
         for proxy_file in files_to_check:
             if proxy_file.exists():
                 try:
                     mtime = proxy_file.stat().st_mtime
-                    if not force and mtime == _last_proxy_mtime and _proxy_pool:
-                        return
-                    _last_proxy_mtime = mtime
+                except OSError:
+                    continue
+                current_mtimes[proxy_file] = mtime
+                if _last_proxy_mtimes.get(proxy_file) != mtime:
+                    changed = True
+        if not changed:
+            return
+
+        lines = []
+        for proxy_file in files_to_check:
+            if proxy_file.exists():
+                try:
                     with open(proxy_file, "r", encoding="utf-8") as f:
                         for line in f:
                             line = line.strip()
@@ -70,25 +83,12 @@ def load_proxy_list(force: bool = False) -> None:
                         p = f"http://{p}"
                     lines.append(p)
 
+        _last_proxy_mtimes = current_mtimes
+        _proxy_list_loaded = True
         _proxy_pool = list(dict.fromkeys(lines))
         _proxy_index = 0
         if _proxy_pool:
             log.info(f"Loaded {len(_proxy_pool)} proxies into rotation pool.")
-        if False:
-            lines = []
-            for p in PROXY_LIST_ENV.split(","):
-                p = p.strip()
-                if p:
-                    if "://" not in p:
-                        p = f"http://{p}"
-                    lines.append(p)
-            _proxy_pool = list(dict.fromkeys(lines))
-            _proxy_index = 0
-            if _proxy_pool:
-                log.info(f"Loaded {len(_proxy_pool)} proxies into rotation pool.")
-        else:
-            _proxy_pool = []
-            _proxy_index = 0
 
 def get_next_proxy() -> Optional[Dict[str, str]]:
     """Get the next proxy from the pool in round-robin fashion."""
@@ -145,14 +145,17 @@ def has_active_flow_leases() -> bool:
         try:
             conn.execute("DELETE FROM active_flow_leases WHERE expires_at <= ?", (time.time(),))
             row = conn.execute("SELECT 1 FROM active_flow_leases LIMIT 1").fetchone()
+            conn.commit()  # persist the expiry cleanup (was rolled back on close)
             return row is not None
         finally:
             conn.close()
     except sqlite3.OperationalError as exc:
-        # During proxy startup the table may not exist yet; never turn a DB
-        # read race into an unguarded rotation.
-        if "no such table" not in str(exc).lower():
-            log.warning("Unable to inspect active stream leases: %s", exc)
+        # A missing leases table means no lease was ever acquired (older DBs
+        # created before init_db added the table), not that a flow is active.
+        # Blocking rotation forever in that case made native rotation a no-op.
+        if "no such table" in str(exc).lower():
+            return False
+        log.warning("Unable to inspect active stream leases: %s", exc)
         return True
 
 
@@ -195,19 +198,21 @@ def get_public_ip() -> Optional[str]:
 
 def get_public_ip_via_proxy(proxy: Dict[str, str]) -> Optional[str]:
     """Fetches current public IP using a specific proxy."""
+    from curl_cffi import requests
     try:
-        from curl_cffi import requests
         resp = requests.get("https://api.ipify.org?format=json", impersonate="chrome124", timeout=10, proxies=proxy)
         if resp.status_code == 200:
-            return resp.json().get("ip")
+            ip = resp.json().get("ip")
+            if ip:
+                return ip
     except Exception:
-        try:
-            from curl_cffi import requests
-            resp = requests.get("https://ifconfig.me/ip", impersonate="chrome124", timeout=10, proxies=proxy)
-            if resp.status_code == 200:
-                return resp.text.strip()
-        except Exception:
-            return None
+        pass
+    try:
+        resp = requests.get("https://ifconfig.me/ip", impersonate="chrome124", timeout=10, proxies=proxy)
+        if resp.status_code == 200:
+            return resp.text.strip() or None
+    except Exception:
+        pass
     return None
 
 
@@ -218,8 +223,10 @@ def get_ip_location(ip: str) -> Dict[str, str]:
     if not ip:
         return {"country": "Unknown", "countryCode": "UN", "flag": "🌐"}
     try:
+        from urllib.parse import quote
+        safe_ip = quote(str(ip), safe="")
         from curl_cffi import requests
-        resp = requests.get(f"http://ip-api.com/json/{ip}", impersonate="chrome124", timeout=5)
+        resp = requests.get(f"http://ip-api.com/json/{safe_ip}", impersonate="chrome124", timeout=5)
         if resp.status_code == 200:
             data = resp.json()
             country_code = data.get("countryCode", "UN")
@@ -274,7 +281,13 @@ def get_warp_bin() -> str:
 # -----------------------------------------------------------------------------
 def rotate_warp(reason: str = "Triggered") -> bool:
     global _current_ip, rotation_count
-    with rotation_lock:
+    # Non-blocking acquire: bail out instead of queueing a duplicate
+    # rotation (also avoids self-deadlock via the /rotate fallback below,
+    # which can POST back into this same process).
+    if not rotation_lock.acquire(blocking=False):
+        log.info("IP rotation already in progress; skipping duplicate request (%s).", reason)
+        return False
+    try:
         with flow_lock:
             if active_flows_count > 0 or has_active_flow_leases():
                 log.info("IP rotation skipped — an active streaming flow lease is in progress.")
@@ -328,16 +341,18 @@ def rotate_warp(reason: str = "Triggered") -> bool:
                                     ip_history.pop(0)
 
                                 try:
-                                    db_path = Path(os.environ.get("METRICS_DB_PATH", "/app/data/metrics.db"))
-                                    if db_path.exists():
-                                        conn = sqlite3.connect(str(db_path))
-                                        cursor = conn.cursor()
-                                        cursor.execute(
-                                            "INSERT INTO ip_history (ip, country, flag, timestamp, reason) VALUES (?, ?, ?, ?, ?)",
-                                            (new_ip, loc.get("country", "Unknown"), loc.get("flag", "🌐"), timestamp_str, reason)
-                                        )
-                                        conn.commit()
-                                        conn.close()
+                                    # Same DB the rest of the system uses; the
+                                    # schema has no `reason` column.
+                                    if FLOW_LEASE_DB_PATH.exists():
+                                        conn = sqlite3.connect(str(FLOW_LEASE_DB_PATH))
+                                        try:
+                                            conn.execute(
+                                                "INSERT INTO ip_history (ip, country, city, flag) VALUES (?, ?, ?, ?)",
+                                                (new_ip, loc.get("country", "Unknown"), loc.get("city", ""), loc.get("flag", "🌐")),
+                                            )
+                                            conn.commit()
+                                        finally:
+                                            conn.close()
                                 except Exception as err:
                                     log.error(f"Failed to write IP rotation to SQLite DB: {err}")
 
@@ -404,13 +419,22 @@ def rotate_warp(reason: str = "Triggered") -> bool:
 
             log.error("All IP rotation methods failed (WARP, remote rotator, proxy).")
             return False
+    finally:
+        rotation_lock.release()
 
 def trigger_container_recycle():
-    """Triggers self-destruction/recycle script if inside container."""
-    try:
-        subprocess.Popen(["python3", "manager.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception as e:
-        log.error(f"Failed to trigger auto-recycle: {e}")
+    """Auto-recycle threshold reached.
+
+    The historical implementation spawned a manager.py that does not exist
+    in this repo/image, so it silently did nothing. Until a real recycle
+    mechanism exists, just reset the counter and tell the operator.
+    """
+    global rotation_count
+    rotation_count = 0
+    log.warning(
+        "AUTO_RECYCLE_THRESHOLD reached; no recycle mechanism is configured. "
+        "Restart the rotator container manually if a fresh WARP registration is needed."
+    )
 
 def handle_rate_limit(attempt: int, initial_delay: int, max_retries: int) -> bool:
     delay = initial_delay * (2 ** (attempt - 1))
@@ -440,6 +464,10 @@ def health_check_loop(endpoint: str, interval: int, initial_delay: int, max_retr
                     log.error(f"Maximum retry attempts ({max_retries}) reached. Pausing health check for 30s.")
                     time.sleep(30)
                     retry_count = 0
+            else:
+                # e.g. Cloudflare 403 challenge: surface it instead of
+                # silently looping forever thinking everything is fine.
+                log.warning(f"Health check endpoint returned HTTP {e.code}; not rotating on non-429.")
         except Exception as e:
             log.debug(f"Health check error: {e}")
 
@@ -461,7 +489,8 @@ def periodic_rotation_loop(interval: int, stop_event: threading.Event) -> None:
 def start_rotator_http_server():
     """Starts a lightweight HTTP server inside warp-rotator container on port 8001 to handle remote rotate requests."""
     try:
-        from fastapi import FastAPI
+        from fastapi import FastAPI, Request
+        from fastapi.responses import JSONResponse
         import uvicorn
         
         rotator_app = FastAPI()
@@ -471,7 +500,12 @@ def start_rotator_http_server():
             return {"status": "healthy", "current_ip": _current_ip, "rotations": rotation_count}
 
         @rotator_app.post("/rotate")
-        def http_rotate():
+        def http_rotate(request: Request):
+            # If ROTATOR_TOKEN is configured, require it (the proxy sends it
+            # as X-Rotator-Token). Unset = open, for trusted docker networks.
+            expected = os.environ.get("ROTATOR_TOKEN", "").strip()
+            if expected and request.headers.get("x-rotator-token") != expected:
+                return JSONResponse(status_code=403, content={"status": "forbidden"})
             success = rotate_warp(reason="Remote HTTP Dashboard Trigger")
             return {"status": "success" if success else "failed", "verified_ip": _current_ip}
         
