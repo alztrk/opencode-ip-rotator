@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 from curl_cffi import CurlHttpVersion
@@ -755,7 +756,23 @@ def trigger_ip_rotation() -> bool:
                     return True
         except Exception as exc:
             log.debug("Rotation trigger to %s failed: %s", url, exc)
-    # All endpoints failed: don't let the cooldown suppress the next attempt.
+
+    # Native fallback: no rotator HTTP service is reachable (common when
+    # only `python server.py` was started). Rotate in-process instead;
+    # rotator.rotate_warp needs Cloudflare WARP (warp-cli) and, on Windows,
+    # an Administrator terminal. Skipped in Docker, where the warp-rotator
+    # container is the only correct owner of the WARP registration.
+    if not Path("/.dockerenv").exists():
+        try:
+            import rotator as _rotator_module
+
+            if _rotator_module.rotate_warp(reason="Upstream 429 quota (in-process)"):
+                log.info("IP rotation succeeded via in-process rotator fallback.")
+                return True
+        except Exception as exc:
+            log.debug("In-process rotation fallback failed: %s", exc)
+
+    # All rotation methods failed: don't let the cooldown suppress the next attempt.
     with _rotation_trigger_lock:
         _last_rotation_trigger_at = 0.0
     return False
@@ -1338,7 +1355,12 @@ async def forward_upstream_request(
         # hand us a different one; otherwise return the 429 as-is instead
         # of hammering the quota-exhausted IP a second time.
         if not rotated and proxy_pool_size() <= 1:
-            log.warning("IP rotation not confirmed and no alternate proxy; returning 429 without retry.")
+            log.warning(
+                "IP rotation not confirmed and no alternate proxy; returning 429 without retry. "
+                "To rotate a quota-exhausted IP: run 'python rotator.py' in a second "
+                "Administrator terminal (requires Cloudflare WARP), add proxies to "
+                "proxies.txt, or switch your VPN exit node."
+            )
             inc_metric("rate_limited_requests")
             prom_requests_rate_limited.labels(model=model_name).inc()
             resp_headers = {"X-Rate-Limit-Reason": category}

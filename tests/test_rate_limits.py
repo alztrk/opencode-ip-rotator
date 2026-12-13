@@ -231,8 +231,19 @@ class RotationTriggerTests(unittest.TestCase):
             mock_open.assert_not_called()
 
     def test_trigger_returns_false_when_rotator_unreachable(self):
-        with patch("urllib.request.urlopen", side_effect=OSError("refused")):
+        # HTTP endpoints down AND in-process fallback fails (mocked, so the
+        # test never runs a real WARP rotation).
+        with patch("urllib.request.urlopen", side_effect=OSError("refused")), patch(
+            "rotator.rotate_warp", return_value=False
+        ):
             self.assertFalse(upstream.trigger_ip_rotation())
+
+    def test_trigger_falls_back_to_inprocess_rotation(self):
+        with patch("urllib.request.urlopen", side_effect=OSError("refused")), patch(
+            "rotator.rotate_warp", return_value=True
+        ) as mock_rotate:
+            self.assertTrue(upstream.trigger_ip_rotation())
+            mock_rotate.assert_called_once()
 
 
 class FlowLeaseDbTests(unittest.TestCase):

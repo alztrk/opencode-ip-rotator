@@ -60,6 +60,8 @@ def test_models_endpoint():
         log(f"FAILED to fetch models: {e}", "ERROR")
         return []
 
+LAST_METRICS = {}
+
 def test_metrics_endpoint():
     log("Testing GET /metrics (Observability & Location Data)...")
     try:
@@ -67,6 +69,7 @@ def test_metrics_endpoint():
         with urlopen(req, timeout=10) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8"))
+                LAST_METRICS.update(data)
                 ip = data.get("verified_public_ip", "Unknown")
                 loc = data.get("location", {})
                 flag = loc.get("flag", "")
@@ -213,6 +216,18 @@ def main():
     else:
         passed = sum(1 for r in results if r)
         print(f" Completed with failures: {passed}/{len(results)} checks passed.")
+        if len(results) > 2 and not all(results[2:]):
+            print()
+            print("  NOTE: completion requests failing with HTTP 429 usually means the")
+            print("  free-tier daily quota for your current egress IP is exhausted")
+            print("  (quota is per public IP and resets at 00:00 UTC). The proxy can")
+            print("  only recover by rotating the egress IP:")
+            print("    - run 'python rotator.py' in a second Administrator terminal")
+            print("      (requires Cloudflare WARP installed), or")
+            print("    - add outbound proxies to proxies.txt, or")
+            print("    - switch your VPN exit node / reconnect for a fresh IP.")
+            print(f"  Current verified IP: {LAST_METRICS.get('verified_public_ip', 'Unknown')}"
+                  f" | outbound proxies loaded: {LAST_METRICS.get('outbound_proxy_count', '?')}")
         print("=" * 60)
         sys.exit(1)
 

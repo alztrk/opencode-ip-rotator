@@ -17,6 +17,7 @@ from core.metrics import STARTUP_TIME, metrics
 import rotator
 from rotator import get_ip_location, get_public_ip
 from services.discovery import get_discovered_models
+from services.proxy_pool import proxy_pool_size
 
 router = APIRouter()
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent.parent / "templates"))
@@ -72,6 +73,7 @@ async def get_metrics(request: Request):
         "rate_limited_requests": metrics["rate_limited_requests"],
         "failed_requests": metrics["failed_requests"],
         "rotation_count": warp_rotations if isinstance(warp_rotations, int) else rotator.rotation_count,
+        "outbound_proxy_count": proxy_pool_size(),
         "verified_public_ip": ip,
         "location": loc,
         "uptime_seconds": int(time.time() - STARTUP_TIME),
