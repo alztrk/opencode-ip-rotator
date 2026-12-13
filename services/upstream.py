@@ -383,13 +383,15 @@ def apply_free_request_shape(
 # ---------------------------------------------------------------------------
 # Error Extraction & Classification
 # ---------------------------------------------------------------------------
-def _extract_error(value: Any) -> Optional[Dict[str, Any]]:
+def _extract_error(value: Any, _depth: int = 0) -> Optional[Dict[str, Any]]:
+    if _depth > 10:  # bound recursion on deeply nested/adversarial payloads
+        return None
     if isinstance(value, dict):
         error = value.get("error")
         if isinstance(error, dict):
             if isinstance(error.get("type"), str):
                 return error
-            nested = _extract_error(error)
+            nested = _extract_error(error, _depth+1)
             if nested:
                 return nested
         if isinstance(value.get("type"), str):
@@ -402,12 +404,12 @@ def _extract_error(value: Any) -> Optional[Dict[str, Any]]:
             }:
                 return value
         for item in value.values():
-            nested = _extract_error(item)
+            nested = _extract_error(item, _depth+1)
             if nested:
                 return nested
     elif isinstance(value, list):
         for item in value:
-            nested = _extract_error(item)
+            nested = _extract_error(item, _depth+1)
             if nested:
                 return nested
     elif isinstance(value, str):
@@ -525,23 +527,106 @@ def response_payload(
     return {"error": {"type": error_type, "message": body or default_message}}
 
 
-def classify_upstream_429(response) -> Tuple[str, Optional[int], object]:
-    retry_after = response.headers.get("retry-after")
+def parse_retry_after(value: Any) -> Optional[int]:
+    """Parse a Retry-After header (delta-seconds or HTTP-date), capped."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
     try:
-        retry_seconds = max(0, int(float(retry_after))) if retry_after else None
+        seconds = int(float(text))
     except (TypeError, ValueError):
-        retry_seconds = None
+        try:
+            when = parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            return None
+        if when is None:
+            return None
+        try:
+            delta = when.timestamp() - time.time()
+        except (OverflowError, OSError, ValueError):
+            return None
+        seconds = int(delta)
+    if seconds < 0:
+        return 0
+    return min(seconds, 7 * 24 * 3600)
+
+
+def classify_upstream_429(response) -> Tuple[str, Optional[int], object]:
+    retry_seconds = parse_retry_after(response.headers.get("retry-after"))
     payload = response_payload(response)
 
-    error = payload.get("error", {}) if isinstance(payload, dict) else {}
+    # `error` may be a string or null (e.g. Cloudflare-style bodies); only
+    # dict-shaped errors carry a type. Anything else is a generic 429.
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        error = {}
     error_type = str(error.get("type", "rate_limit"))
     if error_type in {"FreeUsageLimitError", "GoUsageLimitError", "BlackUsageLimitError"}:
         category = "quota"
-    elif error_type == "RateLimitError":
-        category = "rate_limit"
     else:
         category = "rate_limit"
     return category, retry_seconds, payload
+
+
+_last_rotation_trigger_at = 0.0
+_rotation_trigger_lock = threading.Lock()
+
+
+def _rotate_on_429_enabled() -> bool:
+    return os.environ.get("ROTATE_ON_429", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def trigger_ip_rotation() -> bool:
+    """Ask the rotator service to rotate the egress IP (best effort).
+
+    Called once per 429'd request (with a cooldown so a burst of 429s does
+    not stampede the rotator). In Docker this hits the warp-rotator
+    container; in a native run it hits the rotator process on 127.0.0.1:8001.
+    Returns True only if a rotator confirmed a successful rotation.
+    """
+    global _last_rotation_trigger_at
+    if not _rotate_on_429_enabled():
+        return False
+    try:
+        cooldown = int(os.environ.get("ROTATE_ON_429_COOLDOWN", "30"))
+    except ValueError:
+        cooldown = 30
+    now = time.time()
+    with _rotation_trigger_lock:
+        if cooldown > 0 and now - _last_rotation_trigger_at < cooldown:
+            log.info("Skipping IP rotation trigger (cooldown %.0fs).", cooldown)
+            return False
+        _last_rotation_trigger_at = now
+
+    from urllib.request import Request, urlopen
+
+    endpoints = []
+    for base in (WARP_ROTATOR_URL, "http://127.0.0.1:8001"):
+        url = base.rstrip("/") + "/rotate"
+        if url not in endpoints:
+            endpoints.append(url)
+    extra_headers = {"User-Agent": "opencode-ip-rotator"}
+    rotator_token = os.environ.get("ROTATOR_TOKEN", "").strip()
+    if rotator_token:
+        extra_headers["X-Rotator-Token"] = rotator_token
+    for url in endpoints:
+        try:
+            req = Request(url, data=b"", headers=extra_headers, method="POST")
+            with urlopen(req, timeout=35) as resp:
+                if resp.status != 200:
+                    continue
+                data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, dict) and data.get("status") == "success":
+                    log.info("IP rotation triggered via %s (verified IP: %s)", url, data.get("verified_ip"))
+                    return True
+        except Exception as exc:
+            log.debug("Rotation trigger to %s failed: %s", url, exc)
+    # All endpoints failed: don't let the cooldown suppress the next attempt.
+    with _rotation_trigger_lock:
+        _last_rotation_trigger_at = 0.0
+    return False
 
 
 # ---------------------------------------------------------------------------
