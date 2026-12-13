@@ -662,11 +662,7 @@ def _checked_event(value: Dict[str, Any], retry_after: Optional[int] = None) -> 
 def _retry_after(response: Any) -> Optional[int]:
     headers = getattr(response, "headers", None) or {}
     value = headers.get("retry-after") or headers.get("Retry-After")
-    try:
-        seconds = int(float(value)) if value else None
-    except (TypeError, ValueError):
-        seconds = None
-    return seconds if seconds is not None and seconds >= 0 else None
+    return parse_retry_after(value)
 
 
 def _accumulate_chat_chunk(payload: Dict[str, Any], state: Dict[str, Any]) -> None:
@@ -692,17 +688,20 @@ def _accumulate_chat_chunk(payload: Dict[str, Any], state: Dict[str, Any]) -> No
             delta = {}
         content = delta.get("content")
         if isinstance(content, str):
-            state["content"] += content
+            # List-append + join at the end (string += is O(n^2) on long outputs)
+            state.setdefault("content_parts", []).append(content)
         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
         if isinstance(reasoning, str):
-            state["reasoning_content"] += reasoning
+            state.setdefault("reasoning_parts", []).append(reasoning)
 
         tool_calls = delta.get("tool_calls")
         if isinstance(tool_calls, list):
-            for tc in tool_calls:
+            for pos, tc in enumerate(tool_calls):
                 if not isinstance(tc, dict):
                     continue
-                index = tc.get("index", 0)
+                index = tc.get("index")
+                if not isinstance(index, int):
+                    index = pos if len(tool_calls) > 1 else 0
                 entry = state["tool_calls"].setdefault(
                     index,
                     {
@@ -743,9 +742,11 @@ def collect_chat_completion(response, fallback_model: str) -> Dict[str, Any]:
         payload = _checked_event(payload, _retry_after(response))
         _accumulate_chat_chunk(payload, state)
 
-    message: Dict[str, Any] = {"role": "assistant", "content": state["content"]}
-    if state["reasoning_content"]:
-        message["reasoning_content"] = state["reasoning_content"]
+    assembled_content = "".join(state.get("content_parts", [])) or state.get("content", "")
+    assembled_reasoning = "".join(state.get("reasoning_parts", [])) or state.get("reasoning_content", "")
+    message: Dict[str, Any] = {"role": "assistant", "content": assembled_content}
+    if assembled_reasoning:
+        message["reasoning_content"] = assembled_reasoning
     if state["tool_calls"]:
         message["tool_calls"] = [state["tool_calls"][i] for i in sorted(state["tool_calls"])]
 
@@ -767,6 +768,18 @@ def collect_chat_completion(response, fallback_model: str) -> Dict[str, Any]:
     return result
 
 
+def _join_anthropic_block_parts(block: Dict[str, Any], state: Dict[str, Any], index: Any) -> None:
+    for field, key in (
+        ("text", "text_parts"),
+        ("thinking", "thinking_parts"),
+        ("signature", "signature_parts"),
+    ):
+        parts = state.get(key, {}).get(index)
+        if parts:
+            block[field] = block.get(field, "") + "".join(parts)
+            state[key][index] = []
+
+
 def _accumulate_anthropic_event(payload: Dict[str, Any], state: Dict[str, Any]) -> None:
     event_type = payload.get("type")
     if event_type == "message_start":
@@ -780,7 +793,7 @@ def _accumulate_anthropic_event(payload: Dict[str, Any], state: Dict[str, Any]) 
         block = payload.get("content_block")
         if isinstance(block, dict):
             state["blocks"][index] = dict(block)
-            state["json_buffers"][index] = ""
+            state["json_buffers"][index] = []
     elif event_type == "content_block_delta":
         index = payload.get("index", 0)
         delta = payload.get("delta")
@@ -788,23 +801,31 @@ def _accumulate_anthropic_event(payload: Dict[str, Any], state: Dict[str, Any]) 
         if not isinstance(delta, dict) or not isinstance(block, dict):
             return
         delta_type = delta.get("type")
+        # Append to per-block part lists and join later (avoids O(n^2) +=).
         if delta_type == "text_delta":
-            block["text"] = block.get("text", "") + delta.get("text", "")
+            state.setdefault("text_parts", {}).setdefault(index, []).append(delta.get("text", ""))
         elif delta_type == "input_json_delta":
-            state["json_buffers"][index] += delta.get("partial_json", "")
+            buf = state["json_buffers"].setdefault(index, [])
+            if isinstance(buf, list):
+                buf.append(delta.get("partial_json", ""))
+            else:  # legacy str buffer
+                state["json_buffers"][index] = [buf, delta.get("partial_json", "")]
         elif delta_type == "thinking_delta":
-            block["thinking"] = block.get("thinking", "") + delta.get("thinking", "")
+            state.setdefault("thinking_parts", {}).setdefault(index, []).append(delta.get("thinking", ""))
         elif delta_type == "signature_delta":
-            block["signature"] = block.get("signature", "") + delta.get("signature", "")
+            state.setdefault("signature_parts", {}).setdefault(index, []).append(delta.get("signature", ""))
     elif event_type == "content_block_stop":
         index = payload.get("index", 0)
         block = state["blocks"].get(index)
-        buffer = state["json_buffers"].get(index, "")
-        if isinstance(block, dict) and block.get("type") == "tool_use" and buffer:
-            try:
-                block["input"] = json.loads(buffer)
-            except (TypeError, ValueError):
-                block["input"] = {}
+        raw_buffer = state["json_buffers"].get(index, "")
+        buffer = "".join(raw_buffer) if isinstance(raw_buffer, list) else raw_buffer
+        if isinstance(block, dict):
+            _join_anthropic_block_parts(block, state, index)
+            if block.get("type") == "tool_use" and buffer:
+                try:
+                    block["input"] = json.loads(buffer)
+                except (TypeError, ValueError):
+                    block["input"] = {}
     elif event_type == "message_delta":
         delta = payload.get("delta")
         if isinstance(delta, dict) and delta.get("stop_reason"):
@@ -833,6 +854,11 @@ def collect_anthropic_message(response, fallback_model: str) -> Dict[str, Any]:
         payload = _checked_event(payload, _retry_after(response))
         _accumulate_anthropic_event(payload, state)
 
+    # Blocks whose stop event never arrived (truncated stream) still get parts joined.
+    for _index, _block in state["blocks"].items():
+        if isinstance(_block, dict):
+            _join_anthropic_block_parts(_block, state, _index)
+
     base = state["message"]
     content = [
         state["blocks"][index]
@@ -852,7 +878,7 @@ def collect_anthropic_message(response, fallback_model: str) -> Dict[str, Any]:
 
 
 def collect_responses_api(response, fallback_model: str) -> Dict[str, Any]:
-    text = ""
+    text_parts: List[str] = []
     response_object: Optional[Dict[str, Any]] = None
     output_items: List[Any] = []
     created_at = int(time.time())
@@ -864,7 +890,7 @@ def collect_responses_api(response, fallback_model: str) -> Dict[str, Any]:
         payload = _checked_event(payload, _retry_after(response))
         event_type = payload.get("type")
         if event_type == "response.output_text.delta":
-            text += payload.get("delta", "")
+            text_parts.append(payload.get("delta", ""))
         elif event_type == "response.output_item.done":
             item = payload.get("item")
             if isinstance(item, dict):
@@ -877,6 +903,7 @@ def collect_responses_api(response, fallback_model: str) -> Dict[str, Any]:
     if response_object:
         return response_object
 
+    text = "".join(text_parts)
     result: Dict[str, Any] = {
         "id": f"resp_opencode_{int(time.time())}",
         "object": "response",
@@ -901,7 +928,13 @@ def collect_responses_api(response, fallback_model: str) -> Dict[str, Any]:
 # HTTP/1.1 Upstream Transport Execution
 # ---------------------------------------------------------------------------
 def create_upstream_session(proxies: Optional[Dict[str, str]] = None) -> Session:
-    """Create a fresh HTTP/1.1 session configured with OpenCode-compliant TLS ciphers."""
+    """Create a fresh HTTP/1.1 session configured with OpenCode-compliant TLS ciphers.
+
+    Deliberately one session per request instead of a pool: a curl_cffi
+    Session wraps a single curl handle and is not safe for concurrent use,
+    and egress proxy/IP changes per request make reuse counterproductive.
+    The cost is one TLS handshake per request.
+    """
     session = Session(http_version=CurlHttpVersion.V1_1, proxies=proxies)
     session.curl.setopt(CurlOpt.SSLVERSION, 6)
     session.curl.setopt(CurlOpt.SSL_CIPHER_LIST, TLS12_CIPHERS.encode("utf-8"))
@@ -953,12 +986,7 @@ def upstream_status_response(response, model_name: str) -> JSONResponse:
             }
         }
 
-    retry_after = response.headers.get("retry-after")
-    retry_seconds = None
-    try:
-        retry_seconds = int(float(retry_after)) if retry_after else None
-    except (TypeError, ValueError):
-        pass
+    retry_seconds = parse_retry_after(response.headers.get("retry-after"))
 
     error = error_to_exception(payload, retry_seconds)
     if error:
@@ -974,6 +1002,60 @@ def upstream_status_response(response, model_name: str) -> JSONResponse:
     return JSONResponse(status_code=response.status_code, content=payload)
 
 
+_stream_executor = None
+_stream_executor_lock = threading.Lock()
+
+
+def _get_stream_executor():
+    """Dedicated executor for blocking stream reads.
+
+    The default executor (~min(32, cpu+4) threads) is shared with POSTs and
+    rotation triggers; every active stream parks one worker waiting for the
+    next line, so enough streams starve new requests (head-of-line blocking
+    that worsens under load). Stream reads get their own bounded pool.
+    """
+    global _stream_executor
+    if _stream_executor is None:
+        with _stream_executor_lock:
+            if _stream_executor is None:
+                try:
+                    workers = int(os.environ.get("STREAM_READ_WORKERS", "8"))
+                except ValueError:
+                    workers = 8
+                workers = max(1, min(workers, 64))
+                from concurrent.futures import ThreadPoolExecutor
+
+                _stream_executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="upstream-stream")
+    return _stream_executor
+
+
+def _bumped_user_agent() -> str:
+    """User-Agent with the minor version bumped (for one-shot 426 retries)."""
+    parts = OPENCODE_VERSION.split(".")
+    try:
+        major, minor = int(parts[0]), int(parts[1])
+    except (IndexError, ValueError):
+        return opencode_user_agent()
+    return f"opencode/{OPENCODE_CHANNEL}/{major}.{minor + 1}.0/{OPENCODE_CLIENT_NAME}"
+
+
+def _close_upstream(response, session) -> None:
+    """Close both the response (stream clone handle) and the session.
+
+    curl_cffi streams use a duplicated handle owned by the response;
+    closing only the session leaks the clone's thread/connection on
+    early-exit paths.
+    """
+    try:
+        response.close()
+    except Exception:
+        pass
+    try:
+        session.close()
+    except Exception:
+        pass
+
+
 async def forward_upstream_request(
     endpoint: str,
     target_url: str,
@@ -983,7 +1065,7 @@ async def forward_upstream_request(
     client_wants_stream: Optional[bool] = None,
 ):
     start_time = time.time()
-    metrics["total_requests"] += 1
+    inc_metric("total_requests")
 
     raw_model = payload.get("model")
     discovered = [m["id"] for m in get_discovered_models()]
@@ -1001,9 +1083,8 @@ async def forward_upstream_request(
     # Upstream free tier always requires streaming
     payload["stream"] = True
     headers = build_upstream_headers(raw_request, endpoint)
-    proxies = get_next_outbound_proxy()
 
-    def _execute_post():
+    def _execute_post(proxies):
         sess = create_upstream_session(proxies=proxies)
         try:
             resp = sess.post(
@@ -1018,44 +1099,105 @@ async def forward_upstream_request(
             sess.close()
             raise
 
-    try:
-        response, session = await asyncio.to_thread(_execute_post)
-    except Exception as exc:
-        metrics["failed_requests"] += 1
-        log.error("Failed connecting to upstream %s: %s", target_url, exc)
-        return JSONResponse(
-            status_code=502,
-            content={
-                "error": {
-                    "message": f"Failed connecting to upstream: {exc}",
-                    "type": "upstream_connect_error",
-                    "code": 502,
-                }
-            },
-        )
+    # One retry after a 429: trigger egress-IP rotation, then retry on the
+    # next outbound proxy (if any). Previously a 429 was returned verbatim,
+    # so a quota-exhausted IP stayed stuck until the daily reset.
+    attempted_rotation = False
+    attempted_version_bump = False
+    while True:
+        proxies = await asyncio.to_thread(get_next_outbound_proxy)
+        if proxies is None and os.environ.get("REQUIRE_OUTBOUND_PROXY", "").strip().lower() in ("1", "true", "yes"):
+            inc_metric("failed_requests")
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "message": "No outbound proxy available (REQUIRE_OUTBOUND_PROXY=1).",
+                        "type": "no_outbound_proxy",
+                        "code": 502,
+                    }
+                },
+            )
+        try:
+            response, session = await asyncio.to_thread(_execute_post, proxies)
+        except Exception as exc:
+            inc_metric("failed_requests")
+            log.error("Failed connecting to upstream %s: %s", target_url, exc)
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "message": "Failed connecting to upstream.",
+                        "type": "upstream_connect_error",
+                        "code": 502,
+                    }
+                },
+            )
 
-    # Handle HTTP error statuses
-    if response.status_code == 429:
-        session.close()
-        metrics["rate_limited_requests"] += 1
-        prom_requests_rate_limited.labels(model=model_name).inc()
+        if response.status_code == 426 and not attempted_version_bump:
+            # Upstream raised its minimum client version. Retry once with a
+            # bumped minor version instead of failing every free request.
+            attempted_version_bump = True
+            _close_upstream(response, session)
+            headers["User-Agent"] = _bumped_user_agent()
+            log.warning("Upstream 426 (upgrade required); retrying once with %s", headers["User-Agent"])
+            continue
+
+        if response.status_code != 429:
+            break
+
         category, retry_seconds, err_payload = classify_upstream_429(response)
-        resp_headers = {"X-Rate-Limit-Reason": category}
-        if retry_seconds is not None:
-            resp_headers["Retry-After"] = str(retry_seconds)
-        return JSONResponse(status_code=429, content=err_payload, headers=resp_headers)
+        if attempted_rotation or not _rotate_on_429_enabled():
+            _close_upstream(response, session)
+            inc_metric("rate_limited_requests")
+            prom_requests_rate_limited.labels(model=model_name).inc()
+            resp_headers = {"X-Rate-Limit-Reason": category}
+            if retry_seconds is not None:
+                resp_headers["Retry-After"] = str(retry_seconds)
+            return JSONResponse(status_code=429, content=err_payload, headers=resp_headers)
+
+        attempted_rotation = True
+        _close_upstream(response, session)
+        log.warning(
+            "Upstream 429 (%s) for model '%s'; triggering IP rotation and retrying once.",
+            category,
+            model_name,
+        )
+        rotated = await asyncio.to_thread(trigger_ip_rotation)
+        # Retrying on the same egress IP only helps if the proxy pool can
+        # hand us a different one; otherwise return the 429 as-is instead
+        # of hammering the quota-exhausted IP a second time.
+        if not rotated and proxy_pool_size() <= 1:
+            log.warning("IP rotation not confirmed and no alternate proxy; returning 429 without retry.")
+            inc_metric("rate_limited_requests")
+            prom_requests_rate_limited.labels(model=model_name).inc()
+            resp_headers = {"X-Rate-Limit-Reason": category}
+            if retry_seconds is not None:
+                resp_headers["Retry-After"] = str(retry_seconds)
+            return JSONResponse(status_code=429, content=err_payload, headers=resp_headers)
 
     if response.status_code >= 400:
-        session.close()
-        metrics["failed_requests"] += 1
-        return upstream_status_response(response, model_name)
+        # Read the error body BEFORE closing anything (closing the session
+        # first destroys the payload upstream_status_response needs).
+        result = upstream_status_response(response, model_name)
+        _close_upstream(response, session)
+        inc_metric("failed_requests")
+        return result
 
     # Success: record metrics
-    metrics["successful_requests"] += 1
+    inc_metric("successful_requests")
     prom_requests_success.labels(model=model_name).inc()
 
+    # Acquire the flow lease BEFORE peek/collection (the long waits), so a
+    # concurrent 429-triggered rotation cannot cut this flow mid-stream.
+    # Lets a separate rotator process defer rotation while we are active;
+    # expires on its own if we die mid-stream.
+    lease_id = uuid.uuid4().hex
+    if not await asyncio.to_thread(acquire_flow_lease, lease_id, STREAM_TIMEOUT + 60):
+        log.warning("Could not acquire flow lease %s; stream proceeds unprotected.", lease_id)
+
     if client_wants_stream:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         line_iter = response.iter_lines()
 
         def peek_first_line():
@@ -1067,45 +1209,70 @@ async def forward_upstream_request(
             except Exception as e:
                 return e
 
-        first_line = await loop.run_in_executor(None, peek_first_line)
+        first_line = await loop.run_in_executor(_get_stream_executor(), peek_first_line)
         if isinstance(first_line, Exception):
-            session.close()
+            release_flow_lease(lease_id)
+            _close_upstream(response, session)
+            log.error("Upstream stream error: %s", first_line)
             return JSONResponse(
                 status_code=502,
-                content={"error": {"message": f"Stream error: {first_line}", "code": 502}},
+                content={"error": {"message": "Stream error from upstream.", "code": 502}},
+            )
+
+        if first_line is None:
+            release_flow_lease(lease_id)
+            _close_upstream(response, session)
+            return JSONResponse(
+                status_code=502,
+                content={"error": {"message": "Empty response from upstream.", "code": 502}},
             )
 
         if first_line:
             raw_text = first_line.decode("utf-8", errors="ignore").strip()
             if raw_text.startswith("{") and ("FreeUsageLimitError" in raw_text or "error" in raw_text):
-                session.close()
+                # Only treat as an error if it actually parses as a known
+                # upstream error; otherwise it is a healthy stream whose
+                # first chunk merely contains the word "error".
                 try:
                     err_json = json.loads(raw_text)
-                    err_exc = error_to_exception(err_json)
-                    if err_exc:
-                        return upstream_error_response(err_exc)
                 except Exception:
-                    pass
-                return JSONResponse(status_code=429, content={"error": {"message": raw_text}})
+                    err_json = None
+                err_exc = (
+                    error_to_exception(err_json)
+                    if isinstance(err_json, dict) and "error" in err_json
+                    else None
+                )
+                if err_exc:
+                    release_flow_lease(lease_id)
+                    _close_upstream(response, session)
+                    return upstream_error_response(err_exc)
+                log.debug("First stream chunk looks like an error but did not classify; passing through.")
 
         async def stream_with_first():
             prom_active_flows.inc()
+            last_lease_renewal = time.time()
             try:
                 if first_line:
                     yield first_line + b"\n\n"
                 while True:
                     line = await loop.run_in_executor(
-                        None, lambda: next(line_iter, None)
+                        _get_stream_executor(), lambda: next(line_iter, None)
                     )
                     if line is None:
                         break
+                    # Renew the lease so slow/backpressured streams are not
+                    # rotated mid-flight once the initial TTL expires.
+                    if time.time() - last_lease_renewal > 30:
+                        acquire_flow_lease(lease_id, STREAM_TIMEOUT + 60)
+                        last_lease_renewal = time.time()
                     if line:
                         yield line + b"\n\n"
                     else:
                         yield b"\n"
             finally:
                 prom_active_flows.dec()
-                session.close()
+                release_flow_lease(lease_id)
+                _close_upstream(response, session)
                 prom_request_duration.labels(
                     model=model_name, endpoint=endpoint
                 ).observe(time.time() - start_time)
@@ -1122,31 +1289,36 @@ async def forward_upstream_request(
 
     # Non-streaming request: assemble stream into final JSON
     try:
-        assembled = await asyncio.to_thread(collector_func, response, model_name)
+        assembled = await asyncio.get_running_loop().run_in_executor(
+            _get_stream_executor(), collector_func, response, model_name
+        )
     except UpstreamAPIError as exc:
-        session.close()
+        _close_upstream(response, session)
         return upstream_error_response(exc)
     except Exception as exc:
-        session.close()
+        _close_upstream(response, session)
         log.error("Failed assembling response for %s: %s", model_name, exc)
         return JSONResponse(
             status_code=502,
             content={
                 "error": {
-                    "message": f"Failed assembling response: {exc}",
+                    "message": "Failed assembling response.",
                     "code": 502,
                 }
             },
         )
     finally:
-        session.close()
+        release_flow_lease(lease_id)
+        _close_upstream(response, session)
 
     duration = time.time() - start_time
     prom_request_duration.labels(model=model_name, endpoint=endpoint).observe(duration)
 
-    usage = assembled.get("usage", {})
-    prompt_tokens = usage.get("prompt_tokens", 0)
-    completion_tokens = usage.get("completion_tokens", 0)
+    usage = assembled.get("usage") or {}
+    if not isinstance(usage, dict):
+        usage = {}
+    prompt_tokens = usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0
+    completion_tokens = usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0
     record_usage(model_name, prompt_tokens, completion_tokens, 0.0)
 
     return JSONResponse(status_code=200, content=assembled)
