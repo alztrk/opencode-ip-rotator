@@ -11,7 +11,8 @@ log = logging.getLogger("services.proxy_pool")
 _proxy_pool: List[str] = []
 _proxy_index = 0
 _proxy_lock = threading.Lock()
-_last_proxy_mtime: float = 0.0
+_last_proxy_mtimes: Dict[Path, float] = {}
+_proxy_list_loaded = False
 
 
 def _normalize_proxy(line: str) -> str:
@@ -22,21 +23,33 @@ def _normalize_proxy(line: str) -> str:
 
 
 def load_proxy_list(force: bool = False) -> None:
-    global _proxy_pool, _last_proxy_mtime
+    global _proxy_pool, _last_proxy_mtimes, _proxy_list_loaded
     with _proxy_lock:
-        proxies = []
         files_to_check = [PROXY_LIST_FILE]
         root_file = Path(__file__).resolve().parent.parent / "proxies.txt"
         if root_file != PROXY_LIST_FILE and root_file.exists():
             files_to_check.append(root_file)
 
+        # Per-file mtime tracking: a single shared mtime made the cache
+        # miss the second file and miss env-only changes on every call.
+        changed = force or not _proxy_list_loaded
+        current_mtimes: Dict[Path, float] = {}
         for p_file in files_to_check:
             if p_file.exists():
                 try:
                     mtime = p_file.stat().st_mtime
-                    if not force and mtime == _last_proxy_mtime and _proxy_pool:
-                        return
-                    _last_proxy_mtime = mtime
+                except OSError:
+                    continue
+                current_mtimes[p_file] = mtime
+                if _last_proxy_mtimes.get(p_file) != mtime:
+                    changed = True
+        if not changed:
+            return
+
+        proxies = []
+        for p_file in files_to_check:
+            if p_file.exists():
+                try:
                     with open(p_file, "r", encoding="utf-8") as f:
                         for line in f:
                             line = line.strip()
@@ -52,9 +65,17 @@ def load_proxy_list(force: bool = False) -> None:
                 if p:
                     proxies.append(_normalize_proxy(p))
 
+        _last_proxy_mtimes = current_mtimes
+        _proxy_list_loaded = True
         _proxy_pool = list(dict.fromkeys(proxies))
         if _proxy_pool:
             log.info("Loaded %d proxies into outbound pool.", len(_proxy_pool))
+
+
+def proxy_pool_size() -> int:
+    load_proxy_list()
+    with _proxy_lock:
+        return len(_proxy_pool)
 
 
 def get_next_outbound_proxy() -> Optional[Dict[str, str]]:
@@ -82,4 +103,9 @@ def get_next_outbound_proxy() -> Optional[Dict[str, str]]:
         except Exception:
             pass
 
+    log.warning(
+        "No outbound proxy configured; upstream request will egress via the "
+        "host IP directly. Set proxies.txt / PROXY_LIST / "
+        "CUSTOM_OUTBOUND_PROXY, or REQUIRE_OUTBOUND_PROXY=1 to fail closed."
+    )
     return None
