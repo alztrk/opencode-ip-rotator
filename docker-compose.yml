@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile.proxy
     container_name: opencode_proxy_server
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./data:/app/data
       - ./proxies.txt:/app/data/proxies.txt:ro
@@ -18,7 +18,8 @@ services:
       - PROXY_LIST_FILE=/app/data/proxies.txt
       - PROXY_LIST=${PROXY_LIST:-}
       - WARP_ROTATOR_URL=http://warp-rotator:8001
-      - CORS_ALLOW_ORIGINS=${CORS_ALLOW_ORIGINS:-http://127.0.0.1:8000,http://localhost:8000,*}
+      - CORS_ALLOW_ORIGINS=${CORS_ALLOW_ORIGINS:-http://127.0.0.1:8000,http://localhost:8000}
+      - ROTATOR_TOKEN=${ROTATOR_TOKEN:-}
       - LOG_LEVEL=INFO
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
@@ -33,7 +34,7 @@ services:
       dockerfile: Dockerfile.warp
     container_name: opencode_warp_rotator
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     privileged: true
     cap_add:
       - NET_ADMIN
@@ -49,6 +50,7 @@ services:
       - METRICS_DB_PATH=/app/data/metrics.db
       - PROXY_LIST_FILE=/app/data/proxies.txt
       - PROXY_LIST=${PROXY_LIST:-}
+      - ROTATOR_TOKEN=${ROTATOR_TOKEN:-}
     volumes:
       - ./data:/app/data
       - ./proxies.txt:/app/data/proxies.txt:ro
