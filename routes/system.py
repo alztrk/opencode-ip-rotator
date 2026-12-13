@@ -14,11 +14,19 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from core.config import WARP_ROTATOR_URL
 from core.db import get_recent_ips, load_all_usage
 from core.metrics import STARTUP_TIME, metrics
-from rotator import get_ip_location, get_public_ip, rotation_count
+import rotator
+from rotator import get_ip_location, get_public_ip
 from services.discovery import get_discovered_models
 
 router = APIRouter()
-templates = Jinja2Templates(directory=str(Path("templates")))
+templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent.parent / "templates"))
+
+
+def _get_ip_and_location():
+    """Blocking external lookups; always call via asyncio.to_thread."""
+    ip = get_public_ip()
+    loc = get_ip_location(ip) if ip and ip != "Unknown" else {}
+    return ip, loc
 
 
 def _get_warp_status() -> Dict[str, Any] | None:
@@ -52,16 +60,18 @@ async def get_metrics(request: Request):
     if "text/plain" in accept or "openmetrics" in accept:
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
-    # JSON metrics for test.py and dashboard
-    ip = get_public_ip()
-    loc = get_ip_location(ip) if ip != "Unknown" else {}
+    # JSON metrics for test.py and dashboard. External IP lookups can take
+    # seconds; keep them off the event loop.
+    ip, loc = await asyncio.to_thread(_get_ip_and_location)
+    warp_status = await asyncio.to_thread(_get_warp_status)
+    warp_rotations = warp_status.get("rotations") if warp_status else None
     models = get_discovered_models()
     return {
         "total_requests": metrics["total_requests"],
         "successful_requests": metrics["successful_requests"],
         "rate_limited_requests": metrics["rate_limited_requests"],
         "failed_requests": metrics["failed_requests"],
-        "rotation_count": rotation_count,
+        "rotation_count": warp_rotations if isinstance(warp_rotations, int) else rotator.rotation_count,
         "verified_public_ip": ip,
         "location": loc,
         "uptime_seconds": int(time.time() - STARTUP_TIME),
@@ -74,14 +84,13 @@ async def dashboard(request: Request):
     return templates.TemplateResponse(
         request,
         "dashboard.html",
-        {"metrics": metrics},
+        {},
     )
 
 
 @router.get("/dashboard/stats")
 async def dashboard_stats():
-    ip = get_public_ip()
-    loc = get_ip_location(ip) if ip != "Unknown" else {}
+    ip, loc = await asyncio.to_thread(_get_ip_and_location)
     models = get_discovered_models()
     warp_status = await asyncio.to_thread(_get_warp_status)
     rotation_count = warp_status.get("rotations") if warp_status else None
@@ -98,6 +107,6 @@ async def dashboard_stats():
         "uptime_seconds": int(time.time() - STARTUP_TIME),
         "active_models_count": len(models),
         "models": models,
-        "model_usage": load_all_usage(),
-        "recent_ips": get_recent_ips(limit=10),
+        "model_usage": await asyncio.to_thread(load_all_usage),
+        "recent_ips": await asyncio.to_thread(get_recent_ips, 10),
     }

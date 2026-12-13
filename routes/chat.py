@@ -18,19 +18,33 @@ from services.upstream import (
 log = logging.getLogger("routes.chat")
 router = APIRouter()
 
+MAX_BODY_BYTES = 2_000_000
 
-@router.post("/v1/chat/completions")
-async def chat_completions(raw_request: Request):
+
+async def _read_payload(raw_request: Request):
+    content_length = raw_request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > MAX_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Request body too large")
+        except ValueError:
+            pass
     try:
         payload = await raw_request.json()
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise HTTPException(
             status_code=400, detail="Request body must contain valid JSON"
         ) from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    return payload
 
+
+@router.post("/v1/chat/completions")
+async def chat_completions(raw_request: Request):
+    payload = await _read_payload(raw_request)
     client_wants_stream = bool(payload.get("stream", False))
     payload = apply_free_request_shape(payload, "chat")
-
     return await forward_upstream_request(
         endpoint="chat_completions",
         target_url=CHAT_COMPLETIONS_URL,
@@ -43,16 +57,9 @@ async def chat_completions(raw_request: Request):
 
 @router.post("/v1/messages")
 async def messages(raw_request: Request):
-    try:
-        payload = await raw_request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise HTTPException(
-            status_code=400, detail="Request body must contain valid JSON"
-        ) from exc
-
+    payload = await _read_payload(raw_request)
     client_wants_stream = bool(payload.get("stream", False))
     payload = apply_free_request_shape(payload, "messages")
-
     return await forward_upstream_request(
         endpoint="anthropic_messages",
         target_url=ANTHROPIC_MESSAGES_URL,
@@ -65,16 +72,9 @@ async def messages(raw_request: Request):
 
 @router.post("/v1/responses")
 async def responses(raw_request: Request):
-    try:
-        payload = await raw_request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise HTTPException(
-            status_code=400, detail="Request body must contain valid JSON"
-        ) from exc
-
+    payload = await _read_payload(raw_request)
     client_wants_stream = bool(payload.get("stream", False))
     payload = apply_free_request_shape(payload, "responses")
-
     return await forward_upstream_request(
         endpoint="responses",
         target_url=RESPONSES_URL,
