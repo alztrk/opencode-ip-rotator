@@ -628,7 +628,9 @@ def parse_retry_after(value: Any) -> Optional[int]:
         seconds = int(delta)
     if seconds < 0:
         return 0
-    return min(seconds, 7 * 24 * 3600)
+    # Daily free-quota resets bound any legitimate value to <24h; cap there
+    # so a hostile/buggy upstream cannot stall clients for days.
+    return min(seconds, 24 * 3600)
 
 
 def classify_upstream_429(response) -> Tuple[str, Optional[int], object]:

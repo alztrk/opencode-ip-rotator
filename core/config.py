@@ -33,7 +33,10 @@ DEFAULT_DATA_DIR = (
 DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "big-pickle")
 DEFAULT_MODEL_OVERRIDE = os.environ.get("OPENCODE_DEFAULT_MODEL", "").strip()
 MODEL_DISCOVERY_INTERVAL = int(os.environ.get("MODEL_DISCOVERY_INTERVAL", "300"))
-STREAM_TIMEOUT = int(os.environ.get("STREAM_TIMEOUT", "120"))
+# Total upstream stream budget. Reasoning models can think for minutes
+# before the first token (upstream client idle timeout is 30 min), so 120s
+# was too tight; 600s default, override with STREAM_TIMEOUT.
+STREAM_TIMEOUT = int(os.environ.get("STREAM_TIMEOUT", "600"))
 WARP_ROTATOR_URL = os.environ.get("WARP_ROTATOR_URL", "http://warp-rotator:8001")
 METRICS_DB_PATH = Path(
     os.environ.get("METRICS_DB_PATH", str(DEFAULT_DATA_DIR / "metrics.db"))

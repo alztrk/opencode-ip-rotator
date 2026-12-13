@@ -213,7 +213,7 @@ Requests rotate across the pool in round-robin order.
 | `PORT` | `8000` | Port for the proxy server |
 | `DEFAULT_MODEL` | `big-pickle` | Fallback model if omitted by the client |
 | `MODEL_DISCOVERY_INTERVAL` | `300` | Interval in seconds to refresh free models |
-| `STREAM_TIMEOUT` | `120` | Maximum timeout for upstream streaming requests |
+| `STREAM_TIMEOUT` | `600` | Maximum timeout for upstream streaming requests |
 | `PROXY_LIST_FILE` | `data/proxies.txt` | Path to custom proxy pool file |
 | `CUSTOM_OUTBOUND_PROXY` | `""` | Single static outbound proxy URL |
 | `WARP_ROTATOR_URL` | `http://warp-rotator:8001` | Internal URL for the WARP rotator service |

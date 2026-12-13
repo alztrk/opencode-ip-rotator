@@ -24,7 +24,9 @@ log = logging.getLogger("services.discovery")
 CATALOG_HEADERS = {
     "Accept": "application/json",
     "Authorization": "Bearer public",
-    "User-Agent": "OpenCode-IP-Rotator/1.0",
+    # Match the real client's User-Agent shape (opencode/<channel>/<version>/<name>);
+    # generic/proxy UAs risk edge filtering on the catalog endpoint.
+    "User-Agent": f"opencode/latest/{os.environ.get('OPENCODE_CLIENT_VERSION', '2.5.1')}/cli",
 }
 
 _discovered_models: List[Dict[str, Any]] = []
@@ -37,8 +39,27 @@ def _zero_price(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
 
 
+def _any_nonzero_price(value: Any) -> bool:
+    """True if any nested ``price`` in a cost structure is numeric non-zero."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "price" and isinstance(item, (int, float)) and not isinstance(item, bool):
+                if item != 0:
+                    return True
+            elif _any_nonzero_price(item):
+                return True
+    elif isinstance(value, list):
+        return any(_any_nonzero_price(item) for item in value)
+    return False
+
+
 def is_free_model(model: Dict[str, Any]) -> bool:
-    """Return True when the catalog entry costs nothing for text tokens."""
+    """Return True when the catalog entry costs nothing.
+
+    Mirrors the upstream client, which disables a model for keyless use
+    when *any* cost input is positive — not just text. So a model with
+    free text but paid image/audio modalities is not free here either.
+    """
     cost = model.get("cost")
     if not isinstance(cost, dict):
         return False
@@ -51,7 +72,9 @@ def is_free_model(model: Dict[str, Any]) -> bool:
     if not isinstance(input_cost, dict) or not isinstance(output_cost, dict):
         return False
 
-    return _zero_price(input_cost.get("price")) and _zero_price(output_cost.get("price"))
+    if not (_zero_price(input_cost.get("price")) and _zero_price(output_cost.get("price"))):
+        return False
+    return not _any_nonzero_price(cost)
 
 
 def parse_free_models(payload: Any) -> List[Dict[str, Any]]:

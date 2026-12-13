@@ -55,7 +55,7 @@ class RateLimitClassificationTests(unittest.TestCase):
         from services.upstream import parse_retry_after
 
         self.assertEqual(parse_retry_after("60"), 60)
-        self.assertEqual(parse_retry_after("999999999"), 7 * 24 * 3600)
+        self.assertEqual(parse_retry_after("999999999"), 24 * 3600)
         self.assertIsNone(parse_retry_after("not-a-date"))
         self.assertIsNone(parse_retry_after(None))
 
