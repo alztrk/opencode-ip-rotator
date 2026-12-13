@@ -1357,9 +1357,11 @@ async def forward_upstream_request(
         if not rotated and proxy_pool_size() <= 1:
             log.warning(
                 "IP rotation not confirmed and no alternate proxy; returning 429 without retry. "
-                "To rotate a quota-exhausted IP: run 'python rotator.py' in a second "
-                "Administrator terminal (requires Cloudflare WARP), add proxies to "
-                "proxies.txt, or switch your VPN exit node."
+                "To rotate a quota-exhausted IP without Docker: install Cloudflare WARP "
+                "(free, native Windows/macOS/Linux) and run this server from an "
+                "Administrator terminal, or add proxies to proxies.txt. "
+                "Note: public/free VPN exits are shared IPs whose daily quota is usually "
+                "already exhausted by other users, so toggling a VPN rarely helps."
             )
             inc_metric("rate_limited_requests")
             prom_requests_rate_limited.labels(model=model_name).inc()
