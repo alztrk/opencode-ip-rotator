@@ -217,6 +217,8 @@ Requests rotate across the pool in round-robin order.
 | `PROXY_LIST_FILE` | `data/proxies.txt` | Path to custom proxy pool file |
 | `CUSTOM_OUTBOUND_PROXY` | `""` | Single static outbound proxy URL |
 | `WARP_ROTATOR_URL` | `http://warp-rotator:8001` | Internal URL for the WARP rotator service |
+| `ROTATE_ON_429` | `1` | Trigger egress IP rotation and retry once on an upstream 429 (`0` disables) |
+| `ROTATE_ON_429_COOLDOWN` | `30` | Minimum seconds between rotation triggers from upstream 429s |
 
 ---
 
