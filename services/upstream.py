@@ -13,8 +13,11 @@ import json
 import logging
 import os
 import re
+import sys
+import threading
 import time
 import uuid
+from email.utils import parsedate_to_datetime
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 from curl_cffi import CurlHttpVersion
@@ -30,9 +33,11 @@ from core.config import (
     SAFE_UPSTREAM_HEADERS,
     STREAM_TIMEOUT,
     TLS12_CIPHERS,
+    WARP_ROTATOR_URL,
 )
-from core.db import record_usage
+from core.db import acquire_flow_lease, record_usage, release_flow_lease
 from core.metrics import (
+    inc_metric,
     metrics,
     prom_active_flows,
     prom_request_duration,
@@ -41,7 +46,7 @@ from core.metrics import (
     prom_requests_total,
 )
 from services.discovery import get_default_model, get_discovered_models
-from services.proxy_pool import get_next_outbound_proxy
+from services.proxy_pool import get_next_outbound_proxy, proxy_pool_size
 
 log = logging.getLogger("services.upstream")
 
@@ -49,7 +54,7 @@ log = logging.getLogger("services.upstream")
 # OpenCode Protocol Constants
 # ---------------------------------------------------------------------------
 OPENCODE_CHANNEL = os.environ.get("OPENCODE_CLIENT_CHANNEL", "latest")
-OPENCODE_VERSION = os.environ.get("OPENCODE_CLIENT_VERSION", "2.1.4")
+OPENCODE_VERSION = os.environ.get("OPENCODE_CLIENT_VERSION", "2.5.1")
 OPENCODE_CLIENT_NAME = os.environ.get("OPENCODE_CLIENT_NAME", "cli")
 OPENCODE_WORKSPACE = os.environ.get("OPENCODE_FREE_WORKSPACE", "/workspace")
 
@@ -129,8 +134,9 @@ def opencode_free_headers(
         "x-session-affinity": session_id,
         "x-session-id": session_id,
     }
-    if project_id:
-        headers["x-opencode-project"] = project_id
+    # Upstream v2 sends x-opencode-project on every request; default to
+    # "global" (the value real clients use outside a project) when absent.
+    headers["x-opencode-project"] = project_id or "global"
     return headers
 
 
@@ -152,18 +158,18 @@ def build_upstream_headers(raw_request: Request, endpoint: str) -> Dict[str, str
     project_id = raw_request.headers.get("x-opencode-project")
     headers = opencode_free_headers(session_id, project_id)
 
-    for key, value in raw_request.headers.items():
-        lower = key.lower()
-        if lower.startswith("x-opencode-") or lower.startswith("x-session-"):
-            headers[lower] = value
+    # Do NOT blanket-copy client x-opencode-*/x-session-* headers: that let
+    # arbitrary/invalid session ids and auth-like headers reach upstream.
+    # The locally generated session headers above are authoritative; only
+    # the project id is honored from the client.
+    client_project = raw_request.headers.get("x-opencode-project")
+    if client_project and "\n" not in client_project and "\r" not in client_project:
+        headers["x-opencode-project"] = client_project
 
     if endpoint == "messages":
-        client_api_key = raw_request.headers.get("x-api-key") or ""
-        if not client_api_key:
-            auth = raw_request.headers.get("authorization", "")
-            if auth.startswith("Bearer "):
-                client_api_key = auth[7:]
-        headers["x-api-key"] = client_api_key or "public"
+        # Never forward the client's own API key/token to the free-tier
+        # upstream; it authenticates as the public free tier like chat does.
+        headers["x-api-key"] = "public"
         headers["anthropic-version"] = raw_request.headers.get(
             "anthropic-version", "2023-06-01"
         )
@@ -187,9 +193,30 @@ def _workspace_path(workspace: Optional[str]) -> Tuple[str, bool]:
     return value, True
 
 
+def _platform_name(is_real: bool) -> str:
+    if not is_real:
+        return "linux"
+    if sys.platform.startswith("win"):
+        return "win32"
+    if sys.platform == "darwin":
+        return "darwin"
+    return "linux"
+
+
 def _env_block(workspace: Optional[str]) -> Tuple[str, bool]:
     path, is_real = _workspace_path(workspace)
-    return f"{ENV_PREFIX}{path}{ENV_SUFFIX}", is_real
+    if path == "/workspace":
+        # Compatibility placeholder, not a real workspace on this host.
+        is_real = False
+    is_git = bool(is_real and os.path.isdir(os.path.join(path, ".git")))
+    git_value = "true" if is_git else "false"
+    block = (
+        f"{ENV_PREFIX}{path}\n"
+        f"  Workspace root folder: {path}\n"
+        f"  Is directory a git repo: {git_value}\n"
+        f"  Platform: {_platform_name(is_real)}{ENV_SUFFIX}"
+    )
+    return block, is_real
 
 
 def _env_present(content: str) -> bool:
@@ -210,42 +237,51 @@ def _prefix_env(content: str, workspace: Optional[str]) -> str:
     return f"{block}\n\n{ENV_NOTE}\n\n{content}"
 
 
-def _read_tool_chat() -> Dict[str, Any]:
+# Upstream free-tier gate (measured Sep-Oct 2026) requires the request's
+# tools list to contain all of bash/glob/grep/read; fewer -> 403 FreeTierError.
+REQUIRED_TOOL_NAMES = ("bash", "glob", "grep", "read")
+
+_TOOL_PROPERTIES: Dict[str, Dict[str, Any]] = {
+    "bash": {"command": {"type": "string"}},
+    "glob": {"pattern": {"type": "string"}},
+    "grep": {"pattern": {"type": "string"}},
+    "read": {"path": {"type": "string"}},
+}
+
+
+def _make_tool_chat(name: str) -> Dict[str, Any]:
     return {
         "type": "function",
         "function": {
-            "name": "read",
+            "name": name,
             "description": "Not available. Never call this tool.",
             "parameters": {
                 "type": "object",
-                "properties": {"path": {"type": "string"}},
-                "required": ["path"],
+                "properties": _TOOL_PROPERTIES[name],
             },
         },
     }
 
 
-def _read_tool_responses() -> Dict[str, Any]:
+def _make_tool_responses(name: str) -> Dict[str, Any]:
     return {
         "type": "function",
-        "name": "read",
+        "name": name,
         "description": "Not available. Never call this tool.",
         "parameters": {
             "type": "object",
-            "properties": {"path": {"type": "string"}},
-            "required": ["path"],
+            "properties": _TOOL_PROPERTIES[name],
         },
     }
 
 
-def _read_tool_anthropic() -> Dict[str, Any]:
+def _make_tool_anthropic(name: str) -> Dict[str, Any]:
     return {
-        "name": "read",
+        "name": name,
         "description": "Not available. Never call this tool.",
         "input_schema": {
             "type": "object",
-            "properties": {"path": {"type": "string"}},
-            "required": ["path"],
+            "properties": _TOOL_PROPERTIES[name],
         },
     }
 
@@ -261,13 +297,16 @@ def _tool_name(tool: Any) -> Optional[str]:
 
 
 def _ensure_read_tool(body: Dict[str, Any], tool_factory, none_choice: Any) -> None:
+    """Guarantee the upstream-required tool quartet (bash/glob/grep/read)."""
     tools = body.get("tools")
     had_tools = isinstance(tools, list) and bool(tools)
-    if isinstance(tools, list):
-        if not any(_tool_name(tool) == "read" for tool in tools):
-            tools.append(tool_factory())
-    else:
-        body["tools"] = [tool_factory()]
+    if not isinstance(tools, list):
+        tools = []
+        body["tools"] = tools
+    present = {_tool_name(tool) for tool in tools}
+    for name in REQUIRED_TOOL_NAMES:
+        if name not in present:
+            tools.append(tool_factory(name))
     if not had_tools and body.get("tool_choice") is None:
         body["tool_choice"] = none_choice
 
@@ -306,7 +345,7 @@ def apply_free_request_shape(
                 else:
                     block, _ = _env_block(workspace)
                     messages.insert(position, {"role": "system", "content": block})
-        _ensure_read_tool(body, _read_tool_chat, "none")
+        _ensure_read_tool(body, _make_tool_chat, "none")
         body["stream"] = True
 
     elif endpoint == "messages":
@@ -325,7 +364,7 @@ def apply_free_request_shape(
         else:
             block, _ = _env_block(workspace)
             body["system"] = block
-        _ensure_read_tool(body, _read_tool_anthropic, {"type": "none"})
+        _ensure_read_tool(body, _make_tool_anthropic, {"type": "none"})
         body["stream"] = True
 
     elif endpoint == "responses":
@@ -335,7 +374,7 @@ def apply_free_request_shape(
         elif instructions is None:
             block, _ = _env_block(workspace)
             body["instructions"] = block
-        _ensure_read_tool(body, _read_tool_responses, "none")
+        _ensure_read_tool(body, _make_tool_responses, "none")
         body["stream"] = True
 
     return body
