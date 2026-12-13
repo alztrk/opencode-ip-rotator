@@ -127,6 +127,7 @@ else:
 log = logging.getLogger("rotator")
 
 rotation_lock = threading.Lock()
+_http_server_started = False  # True when THIS process serves /rotate on :8001
 active_flows_count = 0
 flow_lock = threading.Lock()
 _current_ip: Optional[str] = None
@@ -372,10 +373,20 @@ def rotate_warp(reason: str = "Triggered") -> bool:
                         log.error(f"Error during WARP rotation attempt {attempt}: {e}")
                         time.sleep(1)
             else:
-                log.warning("WARP CLI not available locally. Trying remote rotator service...")
+                log.warning(
+                    "WARP CLI ('warp-cli') not found locally (checked PATH and "
+                    "C:\\Program Files\\Cloudflare\\Cloudflare WARP). Native rotation "
+                    "needs Cloudflare WARP installed (free, no Docker): "
+                    "https://www.cloudflare.com/products/warp/ — then restart "
+                    "from an Administrator terminal. Trying remote rotator service..."
+                )
 
-            # Try remote rotator service as fallback
-            rotator_endpoints = ["http://warp-rotator:8001/rotate", "http://127.0.0.1:8001/rotate"]
+            # Try remote rotator service as fallback. Skip our own HTTP
+            # endpoint when this process serves it: calling ourselves only
+            # produced a guaranteed-to-fail duplicate request and log spam.
+            rotator_endpoints = ["http://warp-rotator:8001/rotate"]
+            if not _http_server_started:
+                rotator_endpoints.append("http://127.0.0.1:8001/rotate")
             for endpoint in rotator_endpoints:
                 try:
                     req = Request(endpoint, data=b"", headers={"User-Agent": "rotator-fallback"}, method="POST")
@@ -418,6 +429,13 @@ def rotate_warp(reason: str = "Triggered") -> bool:
                 log.warning("No proxies available for rotation.")
 
             log.error("All IP rotation methods failed (WARP, remote rotator, proxy).")
+            log.error(
+                "No rotation path is available on this machine: install "
+                "Cloudflare WARP (native, no Docker) and run as Administrator, "
+                "add proxies to proxies.txt, or run the warp-rotator container "
+                "via Docker. Current IP %s stays unchanged until then.",
+                old_ip,
+            )
             return False
     finally:
         rotation_lock.release()
@@ -488,6 +506,7 @@ def periodic_rotation_loop(interval: int, stop_event: threading.Event) -> None:
 
 def start_rotator_http_server():
     """Starts a lightweight HTTP server inside warp-rotator container on port 8001 to handle remote rotate requests."""
+    global _http_server_started
     try:
         from fastapi import FastAPI, Request
         from fastapi.responses import JSONResponse
@@ -513,6 +532,7 @@ def start_rotator_http_server():
         def http_status():
             return {"current_ip": _current_ip, "rotations": rotation_count, "history": ip_history}
 
+        _http_server_started = True
         uvicorn.run(rotator_app, host="0.0.0.0", port=8001, log_level="warning")
     except Exception as e:
         log.error(f"Failed to start rotator HTTP listener: {e}")
