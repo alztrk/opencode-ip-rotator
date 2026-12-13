@@ -1,3 +1,4 @@
+import threading
 import time
 from typing import Any, Dict
 
@@ -13,6 +14,19 @@ metrics: Dict[str, Any] = {
     "failed_requests": 0,
     "discovered_models_count": 0,
 }
+
+_metrics_lock = threading.Lock()
+
+
+def inc_metric(name: str, amount: int = 1) -> None:
+    """Thread-safe increment (plain ``metrics[x] += 1`` races across threads)."""
+    with _metrics_lock:
+        metrics[name] = int(metrics.get(name, 0)) + amount
+
+
+def set_metric(name: str, value: Any) -> None:
+    with _metrics_lock:
+        metrics[name] = value
 
 # Prometheus metrics
 prom_requests_total = Counter(

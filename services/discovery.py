@@ -127,7 +127,7 @@ def refresh_models_once() -> bool:
 
     with _discovery_lock:
         _discovered_models = new_models
-        metrics["discovered_models_count"] = len(new_models)
+        metrics["discovered_models_count"] = len(new_models)  # under _discovery_lock; gauge-style set
 
     log.info("Auto-discovery refreshed: %d free models available.", len(new_models))
     return True
@@ -139,11 +139,18 @@ def discovery_worker() -> None:
         _stop_event.wait(MODEL_DISCOVERY_INTERVAL)
 
 
+_worker_thread: Optional[threading.Thread] = None
+
+
 def start_discovery() -> None:
+    global _worker_thread
+    if _worker_thread is not None and _worker_thread.is_alive():
+        return  # already running; avoid duplicate workers on reload/re-start
     _stop_event.clear()
-    refresh_models_once()
-    thread = threading.Thread(target=discovery_worker, daemon=True)
-    thread.start()
+    # discovery_worker refreshes immediately on its first iteration, in its
+    # own thread, so startup never blocks on the network (up to ~10s).
+    _worker_thread = threading.Thread(target=discovery_worker, daemon=True, name="model-discovery")
+    _worker_thread.start()
 
 
 def stop_discovery() -> None:

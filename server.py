@@ -14,9 +14,12 @@ from services.discovery import start_discovery, stop_discovery
 from services.proxy_pool import load_proxy_list
 
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+_level = getattr(logging, LOG_LEVEL, logging.INFO)
+if not isinstance(_level, int):  # e.g. LOG_LEVEL=config (a module, not a level)
+    _level = logging.INFO
 logging.basicConfig(
     format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    level=_level,
     datefmt="%Y-%m-%d %H:%M:%S",
     force=True,
 )
