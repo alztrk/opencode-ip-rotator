@@ -75,6 +75,8 @@ async def get_metrics(request: Request):
         "rotation_count": warp_rotations if isinstance(warp_rotations, int) else rotator.rotation_count,
         "outbound_proxy_count": proxy_pool_size(),
         "verified_public_ip": ip,
+        "ip_probe_scope": "proxy_server_default_route",
+        "warp_reported_ip": warp_status.get("current_ip") if warp_status else None,
         "location": loc,
         "uptime_seconds": int(time.time() - STARTUP_TIME),
         "discovered_models": [m["id"] for m in models],
@@ -100,6 +102,8 @@ async def dashboard_stats():
         rotation_count = None
     return {
         "verified_ip": ip,
+        "ip_probe_scope": "proxy_server_default_route",
+        "warp_reported_ip": warp_status.get("current_ip") if warp_status else None,
         "location": loc,
         "total_requests": metrics["total_requests"],
         "successful_requests": metrics["successful_requests"],
