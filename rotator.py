@@ -34,6 +34,7 @@ WARP_PROXY_URL = os.environ.get("WARP_PROXY_URL", "").strip()
 WARP_STARTUP_TIMEOUT = int(os.environ.get("WARP_STARTUP_TIMEOUT", "20"))
 WARP_RECONNECT_TIMEOUT = int(os.environ.get("WARP_RECONNECT_TIMEOUT", "20"))
 WARP_REGISTRATION_ATTEMPTS = int(os.environ.get("WARP_REGISTRATION_ATTEMPTS", "6"))
+WARP_ROTATION_ATTEMPTS = int(os.environ.get("WARP_ROTATION_ATTEMPTS", "2"))
 WARP_STATUS_CACHE_TTL = float(os.environ.get("WARP_STATUS_CACHE_TTL", "10"))
 # A rotation only counts when the public egress IP really changed and the
 # Cloudflare trace reports warp=on. Opt out only for debugging/tests.
@@ -725,7 +726,7 @@ def rotate_warp(reason: str = "Triggered") -> bool:
             # failure, not a successful rotation.
             warp_bin = get_warp_bin()
             if shutil.which(warp_bin) or os.path.exists(warp_bin):
-                max_attempts = 4
+                max_attempts = max(1, WARP_ROTATION_ATTEMPTS)
                 for attempt in range(1, max_attempts + 1):
                     attempts = attempt
                     try:

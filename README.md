@@ -258,6 +258,7 @@ Requests rotate across the pool in round-robin order.
 | `WARP_PROXY_PORT` | `40000` | Loopback SOCKS5 port used by `warp-cli mode proxy` |
 | `WARP_ROTATION_INTERVAL` | `300` (Compose: `0`) | Periodic rotation seconds; `0` disables it. Compose disables periodic churn and rotates on demand instead |
 | `WARP_REGISTRATION_ATTEMPTS` | `6` | Retries for `warp-cli registration new` after a transient Cloudflare API failure |
+| `WARP_ROTATION_ATTEMPTS` | `2` | Fresh-registration attempts per rotation; each attempt briefly reconnects the tunnel |
 | `WARP_REQUIRE_IP_CHANGE` | `1` | Only report a rotation as successful when the verified egress IP changed |
 | `REQUIRE_OUTBOUND_PROXY` | `0` (Compose: `1`) | Fail closed with HTTP 502 instead of direct egress when no outbound proxy exists |
 | `CUSTOM_OUTBOUND_PROXY` | `""` | Single static outbound proxy; used when `proxies.txt` / `PROXY_LIST` is empty |
