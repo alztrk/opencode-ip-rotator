@@ -68,6 +68,18 @@ def init_db() -> None:
         )
         """
     )
+    # Serialize schema inspection and migration across both containers.
+    with _db_lock:
+        conn = get_conn()
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(ip_history)")}
+                if "city" not in columns:
+                    conn.execute("ALTER TABLE ip_history ADD COLUMN city TEXT")
+                    log.info("Migrated ip_history: added city column")
+        finally:
+            conn.close()
     db_execute(
         """
         CREATE TABLE IF NOT EXISTS active_flow_leases (
