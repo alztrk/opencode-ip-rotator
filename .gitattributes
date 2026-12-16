@@ -1,0 +1,4 @@
+# Shell entrypoints are executed inside Linux containers; CRLF breaks them.
+*.sh text eol=lf
+Dockerfile* text eol=lf
+docker-compose*.yml text eol=lf

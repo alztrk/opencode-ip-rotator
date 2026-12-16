@@ -47,7 +47,7 @@ from core.metrics import (
     prom_requests_total,
 )
 from services.discovery import get_default_model, get_discovered_models
-from services.proxy_pool import get_next_outbound_proxy, proxy_pool_size
+from services.proxy_pool import get_next_outbound_proxy
 
 log = logging.getLogger("services.upstream")
 
@@ -704,6 +704,7 @@ def classify_upstream_429(response) -> Tuple[str, Optional[int], object]:
 
 
 _last_rotation_trigger_at = 0.0
+_rotation_blocked_until = 0.0
 _rotation_trigger_lock = threading.Lock()
 
 
@@ -719,15 +720,25 @@ def trigger_ip_rotation() -> bool:
     container; in a native run it hits the rotator process on 127.0.0.1:8001.
     Returns True only if a rotator confirmed a successful rotation.
     """
-    global _last_rotation_trigger_at
+    global _last_rotation_trigger_at, _rotation_blocked_until
     if not _rotate_on_429_enabled():
         return False
     try:
         cooldown = int(os.environ.get("ROTATE_ON_429_COOLDOWN", "30"))
     except ValueError:
         cooldown = 30
+    try:
+        failure_cooldown = int(os.environ.get("ROTATE_ON_429_FAILURE_COOLDOWN", "300"))
+    except ValueError:
+        failure_cooldown = 300
     now = time.time()
     with _rotation_trigger_lock:
+        if now < _rotation_blocked_until:
+            log.info(
+                "IP rotation is in failure backoff for another %.0fs.",
+                _rotation_blocked_until - now,
+            )
+            return False
         if cooldown > 0 and now - _last_rotation_trigger_at < cooldown:
             log.info("Skipping IP rotation trigger (cooldown %.0fs).", cooldown)
             return False
@@ -747,11 +758,13 @@ def trigger_ip_rotation() -> bool:
     for url in endpoints:
         try:
             req = Request(url, data=b"", headers=extra_headers, method="POST")
-            with urlopen(req, timeout=35) as resp:
+            with urlopen(req, timeout=120) as resp:
                 if resp.status != 200:
                     continue
                 data = json.loads(resp.read().decode("utf-8"))
                 if isinstance(data, dict) and data.get("status") == "success":
+                    with _rotation_trigger_lock:
+                        _rotation_blocked_until = 0.0
                     log.info("IP rotation triggered via %s (verified IP: %s)", url, data.get("verified_ip"))
                     return True
         except Exception as exc:
@@ -767,14 +780,21 @@ def trigger_ip_rotation() -> bool:
             import rotator as _rotator_module
 
             if _rotator_module.rotate_warp(reason="Upstream 429 quota (in-process)"):
+                with _rotation_trigger_lock:
+                    _rotation_blocked_until = 0.0
                 log.info("IP rotation succeeded via in-process rotator fallback.")
                 return True
         except Exception as exc:
             log.debug("In-process rotation fallback failed: %s", exc)
 
-    # All rotation methods failed: don't let the cooldown suppress the next attempt.
+    # Rotation failed (unchanged IP or unreachable). Back off so a burst of
+    # quota 429s cannot repeatedly tear down the WARP tunnel.
     with _rotation_trigger_lock:
-        _last_rotation_trigger_at = 0.0
+        _rotation_blocked_until = time.time() + max(0, failure_cooldown)
+    log.warning(
+        "IP rotation did not produce a verified new IP; backing off for %ss.",
+        failure_cooldown,
+    )
     return False
 
 
@@ -1334,9 +1354,26 @@ async def forward_upstream_request(
             break
 
         category, retry_seconds, err_payload = classify_upstream_429(response)
-        if attempted_rotation or not _rotate_on_429_enabled():
+        if category == "rate_limit":
+            # A generic throttle is not an exhausted per-IP quota. Rotating
+            # the egress IP would only churn the tunnel and hammer upstream,
+            # so honour Retry-After and return the 429 unchanged.
             _close_upstream(response, session)
             inc_metric("rate_limited_requests")
+            prom_requests_rate_limited.labels(model=model_name).inc()
+            resp_headers = {"X-Rate-Limit-Reason": category}
+            if retry_seconds is not None:
+                resp_headers["Retry-After"] = str(retry_seconds)
+            log.warning(
+                "Upstream throttle 429 for model '%s' (Retry-After=%s); not rotating.",
+                model_name,
+                retry_seconds,
+            )
+            return JSONResponse(status_code=429, content=err_payload, headers=resp_headers)
+
+        if attempted_rotation or not _rotate_on_429_enabled():
+            _close_upstream(response, session)
+            inc_metric("quota_limited_requests")
             prom_requests_rate_limited.labels(model=model_name).inc()
             resp_headers = {"X-Rate-Limit-Reason": category}
             if retry_seconds is not None:
@@ -1354,21 +1391,22 @@ async def forward_upstream_request(
         # Retrying on the same egress IP only helps if the proxy pool can
         # hand us a different one; otherwise return the 429 as-is instead
         # of hammering the quota-exhausted IP a second time.
-        if not rotated and proxy_pool_size() <= 1:
+        if not rotated:
             log.warning(
-                "IP rotation not confirmed and no alternate proxy; returning 429 without retry. "
+                "IP rotation not confirmed; returning 429 without retry. "
                 "To rotate a quota-exhausted IP without Docker: install Cloudflare WARP "
                 "(free, native Windows/macOS/Linux) and run this server from an "
                 "Administrator terminal, or add proxies to proxies.txt. "
                 "Note: public/free VPN exits are shared IPs whose daily quota is usually "
                 "already exhausted by other users, so toggling a VPN rarely helps."
             )
-            inc_metric("rate_limited_requests")
+            inc_metric("quota_limited_requests")
             prom_requests_rate_limited.labels(model=model_name).inc()
             resp_headers = {"X-Rate-Limit-Reason": category}
             if retry_seconds is not None:
                 resp_headers["Retry-After"] = str(retry_seconds)
             return JSONResponse(status_code=429, content=err_payload, headers=resp_headers)
+
 
     if response.status_code >= 400:
         # Read the error body BEFORE closing anything (closing the session

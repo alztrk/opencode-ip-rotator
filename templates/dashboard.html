@@ -58,6 +58,12 @@
         .history-time { grid-column: 1 / -1; }
         .message { min-height: 20px; margin: 18px 0 0; color: var(--muted); font-size: 12px; }
         .message[data-state="error"] { color: #9a3e2b; }
+        .network-panel { margin-top: 18px; }
+        .diag-table th { width: 34%; border-top: 1px solid #edf0ed; font-size: 12px; font-weight: 550; vertical-align: top; }
+        .diag-table td { border-top: 1px solid #edf0ed; }
+        .diag-table th[scope="row"] { color: var(--muted); }
+        .mono-cell { overflow-wrap: anywhere; font-family: "Cascadia Code", "Cascadia Mono", Consolas, monospace; font-size: 12px; }
+        .state-warning { color: var(--warning); font-weight: 600; }
 
         @media (max-width: 720px) {
             .overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -95,7 +101,7 @@
 
         <section class="overview" aria-label="Current network metrics">
             <div class="overview-item">
-                <p class="label">Public IP</p>
+                <p class="label">Proxy egress IP</p>
                 <p id="ip" class="value mono">Loading</p>
                 <p id="location" class="detail">Checking location</p>
             </div>
@@ -107,12 +113,31 @@
             <div class="overview-item">
                 <p class="label">WARP rotations</p>
                 <p id="rotations" class="value">—</p>
-                <p class="detail">Since rotator start</p>
+                <p class="detail">Verified IP changes</p>
             </div>
             <div class="overview-item">
                 <p class="label">429 responses</p>
                 <p id="ratelimits" class="value warning">—</p>
-                <p class="detail">Rate limit responses</p>
+                <p id="ratelimit-detail" class="detail">Quota · throttle</p>
+            </div>
+        </section>
+
+        <section class="panel network-panel" aria-labelledby="network-heading">
+            <div class="panel-heading">
+                <h2 id="network-heading">Network diagnostics</h2>
+                <span id="network-note" class="panel-note">—</span>
+            </div>
+            <div class="table-wrap">
+                <table class="diag-table">
+                    <tbody>
+                        <tr><th scope="row">Host public IP</th><td id="diag-host" class="mono-cell">—</td></tr>
+                        <tr><th scope="row">Proxy egress IP</th><td id="diag-egress" class="mono-cell">—</td></tr>
+                        <tr><th scope="row">WARP IPv4</th><td id="diag-warp4" class="mono-cell">—</td></tr>
+                        <tr><th scope="row">WARP IPv6</th><td id="diag-warp6" class="mono-cell">—</td></tr>
+                        <tr><th scope="row">WARP tunnel</th><td id="diag-tunnel">—</td></tr>
+                        <tr><th scope="row">Last rotation</th><td id="diag-rotation">—</td></tr>
+                    </tbody>
+                </table>
             </div>
         </section>
 
@@ -206,30 +231,116 @@
             }
         }
 
+        function renderRotation(rotation) {
+            if (!rotation || rotation.success === null || rotation.success === undefined) {
+                if (rotation && rotation.attempted_at && !rotation.finished_at) {
+                    setText("diag-rotation", `In progress${rotation.reason ? ` · ${rotation.reason}` : ""}`);
+                } else {
+                    setText("diag-rotation", "No rotation recorded yet");
+                }
+                return;
+            }
+            const reason = rotation.reason ? ` · ${rotation.reason}` : "";
+            const attempts = Number.isSafeInteger(rotation.attempts) ? ` · ${rotation.attempts} attempt(s)` : "";
+            if (rotation.success) {
+                setText(
+                    "diag-rotation",
+                    `Verified: ${rotation.previous_ip || "?"} → ${rotation.new_ip || "?"}${attempts}${reason}`,
+                );
+            } else {
+                setText(
+                    "diag-rotation",
+                    `Failed: ${rotation.error || "IP did not change"}${attempts}${reason}`,
+                );
+            }
+        }
+
+        function renderNetwork(network) {
+            const data = network || {};
+            const warp = data.warp || {};
+            setText("diag-host", data.host_ip || "Unavailable");
+            setText(
+                "diag-egress",
+                data.proxy_egress_ip || (warp.current_ip ? `${warp.current_ip} (last known)` : "Unavailable"),
+            );
+            setText("diag-warp4", warp.egress_ipv4 || "Unavailable");
+            setText("diag-warp6", warp.egress_ipv6 || "Unavailable (no IPv6)");
+
+            const tunnelState = warp.tunnel_ok
+                ? `Active (${warp.warp || "on"}${warp.colo ? `, ${warp.colo}` : ""})`
+                : `Inactive (${warp.warp || "unknown"}${warp.warp_cli_status ? `, cli=${warp.warp_cli_status}` : ""})`;
+            const tunnelNode = document.getElementById("diag-tunnel");
+            tunnelNode.textContent = tunnelState;
+            tunnelNode.className = warp.tunnel_ok ? "" : "state-warning";
+
+            renderRotation(warp.last_rotation);
+
+            const note = document.getElementById("network-note");
+            if (data.direct_egress_detected) {
+                note.textContent = "Direct egress detected";
+                note.className = "panel-note state-warning";
+            } else if (data.outbound_kind === "warp") {
+                note.textContent = "Upstream uses the WARP tunnel";
+                note.className = "panel-note";
+            } else if (data.outbound_kind === "pool" || data.outbound_kind === "custom") {
+                note.textContent = `Upstream uses ${data.outbound_kind} proxy`;
+                note.className = "panel-note";
+            } else {
+                note.textContent = "No outbound path configured";
+                note.className = "panel-note state-warning";
+            }
+        }
+
         async function refreshDashboard() {
             const message = document.getElementById("dashboard-message");
             try {
                 const response = await fetch("/dashboard/stats", { cache: "no-store" });
                 if (!response.ok) throw new Error("Dashboard request failed");
                 const data = await response.json();
-                setText("ip", typeof data.verified_ip === "string" && data.verified_ip ? data.verified_ip : "Unavailable");
+                const network = data.network || {};
+                const egressDisplay = data.verified_ip || (network.warp && network.warp.current_ip ? `${network.warp.current_ip} (last known)` : "Unavailable");
+                setText("ip", typeof egressDisplay === "string" && egressDisplay ? egressDisplay : "Unavailable");
                 const location = data.location || {};
-                setText("location", [location.country, location.city].filter(Boolean).join(" · ") || "Location unavailable");
+                const warpSuffix = network.proxy_egress_warp === "on" ? " · WARP" : "";
+                setText("location", ([location.country, location.city].filter(Boolean).join(" · ") || "Location unavailable") + warpSuffix);
                 setText("requests", formatCount(data.total_requests));
                 setText("rotations", formatCount(data.rotation_count));
                 setText("ratelimits", formatCount(data.rate_limited_requests));
+                setText(
+                    "ratelimit-detail",
+                    `${formatCount(data.quota_limited_requests)} quota · ${formatCount(data.rate_limited_requests)} throttle`,
+                );
+                renderNetwork(network);
                 renderUsage(data.model_usage);
                 renderHistory(data.recent_ips);
 
                 const rotatorOnline = data.rotator_status === "online";
-                message.dataset.state = "";
-                setText("dashboard-message", rotatorOnline ? "Metrics update automatically." : "WARP rotation data is unavailable; other metrics are current.");
+                if (network.direct_egress_detected) {
+                    message.dataset.state = "error";
+                    setText(
+                        "dashboard-message",
+                        "Direct egress detected: proxy traffic is bypassing WARP. Check the WARP proxy listener and outbound proxy settings.",
+                    );
+                } else if (!rotatorOnline) {
+                    message.dataset.state = "error";
+                    setText("dashboard-message", "WARP rotation data is unavailable; other metrics are current.");
+                } else {
+                    message.dataset.state = "";
+                    setText("dashboard-message", "Metrics update automatically.");
+                }
             } catch {
                 setText("ip", "Unavailable");
                 setText("location", "Location unavailable");
                 setText("requests", "—");
                 setText("rotations", "—");
                 setText("ratelimits", "—");
+                setText("ratelimit-detail", "Quota · throttle");
+                setText("diag-host", "Unavailable");
+                setText("diag-egress", "Unavailable");
+                setText("diag-warp4", "Unavailable");
+                setText("diag-warp6", "Unavailable");
+                setText("diag-tunnel", "Unavailable");
+                setText("diag-rotation", "Unavailable");
                 message.dataset.state = "error";
                 setText("dashboard-message", "Dashboard data could not be loaded. Retrying shortly.");
             }

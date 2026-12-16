@@ -25,10 +25,12 @@ This starts, in one process:
   IP the moment it detects you've run into your OpenCode usage limit.
 
 OpenCode enforces its free tier per public IP. When upstream returns a
-``FreeUsageLimitError`` / HTTP 429, the proxy increments
-``metrics["rate_limited_requests"]``. The watchdog detects that increase and
+``FreeUsageLimitError`` / quota HTTP 429, the proxy increments
+``metrics["quota_limited_requests"]``. The watchdog detects that increase and
 rotates via WARP so the next request arrives from a fresh IP with a fresh
-limit — effectively resetting your OpenCode limit automatically.
+limit — effectively resetting your OpenCode limit automatically. Generic
+throttles increment ``rate_limited_requests`` instead and never trigger
+rotation.
 """
 
 import logging
@@ -44,6 +46,10 @@ from server import app
 from rotator import (
     rotate_warp,
     get_public_ip,
+    get_warp_ipv4,
+    _ensure_warp_proxy_mode,
+    _wait_for_warp,
+    WARP_STARTUP_TIMEOUT,
     load_proxy_list,
     health_check_loop,
     periodic_rotation_loop,
@@ -67,30 +73,29 @@ _limit_state_lock = threading.Lock()
 
 
 def _record_limit_baseline() -> None:
-    """Snapshot the rate-limit counter so only *new* limit hits trigger rotation."""
+    """Snapshot the quota counter so only *new* limit hits trigger rotation."""
     global _last_rate_limited
     with _limit_state_lock:
-        _last_rate_limited = int(metrics.get("rate_limited_requests", 0))
+        _last_rate_limited = int(metrics.get("quota_limited_requests", 0))
 
 
 def check_opencode_limit_and_rotate() -> None:
-    """Rotate the IP when a new OpenCode free-tier limit is detected.
+    """Rotate the IP when a new OpenCode free-tier quota is detected.
 
-    The proxy increments ``metrics["rate_limited_requests"]`` whenever the
-    upstream returns HTTP 429 / ``FreeUsageLimitError``. We detect the
-    increase and rotate via WARP so the next request arrives from a fresh IP
-    with a fresh OpenCode free limit.
+    Only quota responses (``FreeUsageLimitError`` etc.) increment
+    ``quota_limited_requests``. Generic throttles keep their ``Retry-After``
+    and deliberately do not trigger rotation.
     """
     global _last_rate_limited
     with _limit_state_lock:
-        current = int(metrics.get("rate_limited_requests", 0))
+        current = int(metrics.get("quota_limited_requests", 0))
         if current <= _last_rate_limited:
             return
         _last_rate_limited = current
 
     log.warning(
-        "OpenCode free-tier usage limit detected "
-        "(rate_limited_requests=%d). Rotating IP to reset limit...",
+        "OpenCode free-tier quota detected "
+        "(quota_limited_requests=%d). Rotating IP to reset limit...",
         current,
     )
     try:
@@ -120,9 +125,16 @@ def run_proxy_server() -> None:
 
 def main() -> None:
     load_proxy_list()
-    ip = get_public_ip()
+    # Prefer the WARP proxy listener so the unified process routes upstream
+    # traffic through the tunnel rather than the host adapter.
+    try:
+        _ensure_warp_proxy_mode()
+        _wait_for_warp(WARP_STARTUP_TIMEOUT)
+    except Exception as exc:  # pragma: no cover - native WARP may be absent
+        log.warning("Could not prepare WARP proxy mode: %s", exc)
+    ip = get_warp_ipv4() or get_public_ip()
     log.info(
-        "Starting OpenCode IP Rotator & Proxy Server (initial public IP: %s)",
+        "Starting OpenCode IP Rotator & Proxy Server (initial WARP IP: %s)",
         ip,
     )
 

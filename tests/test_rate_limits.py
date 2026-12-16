@@ -209,9 +209,11 @@ class FakeHTTPResponse:
 class RotationTriggerTests(unittest.TestCase):
     def setUp(self):
         upstream._last_rotation_trigger_at = 0.0
+        upstream._rotation_blocked_until = 0.0
 
     def tearDown(self):
         upstream._last_rotation_trigger_at = 0.0
+        upstream._rotation_blocked_until = 0.0
 
     def test_trigger_posts_rotate_and_reports_success(self):
         with patch("urllib.request.urlopen", return_value=FakeHTTPResponse({"status": "success", "verified_ip": "1.2.3.4"})) as mock_open:
@@ -245,6 +247,15 @@ class RotationTriggerTests(unittest.TestCase):
             self.assertTrue(upstream.trigger_ip_rotation())
             mock_rotate.assert_called_once()
 
+    def test_failed_rotation_sets_failure_backoff(self):
+        with patch("urllib.request.urlopen", side_effect=OSError("refused")), patch(
+            "rotator.rotate_warp", return_value=False
+        ) as mock_rotate:
+            self.assertFalse(upstream.trigger_ip_rotation())
+            self.assertFalse(upstream.trigger_ip_rotation())
+            mock_rotate.assert_called_once()
+
+
 
 class FlowLeaseDbTests(unittest.TestCase):
     def test_init_db_creates_lease_table_and_roundtrip(self):
@@ -266,6 +277,112 @@ class FlowLeaseDbTests(unittest.TestCase):
                 self.assertEqual(db.db_fetchall("SELECT id FROM active_flow_leases"), [])
             finally:
                 db.METRICS_DB_PATH = original
+
+
+class RotationVerificationTests(unittest.TestCase):
+    def setUp(self):
+        self._original = {
+            "ip": rotator._current_ip,
+            "count": rotator.rotation_count,
+            "last": dict(rotator.last_rotation),
+            "db": rotator.FLOW_LEASE_DB_PATH,
+            "server": rotator._http_server_started,
+        }
+        rotator._current_ip = "1.2.3.4"
+        rotator.rotation_count = 0
+        rotator._http_server_started = False
+        rotator.last_rotation.update(
+            {
+                "attempted_at": None,
+                "finished_at": None,
+                "success": None,
+                "reason": None,
+                "previous_ip": None,
+                "new_ip": None,
+                "attempts": 0,
+                "error": None,
+            }
+        )
+
+    def tearDown(self):
+        rotator._current_ip = self._original["ip"]
+        rotator.rotation_count = self._original["count"]
+        rotator.last_rotation.clear()
+        rotator.last_rotation.update(self._original["last"])
+        rotator.FLOW_LEASE_DB_PATH = self._original["db"]
+        rotator._http_server_started = self._original["server"]
+
+    def _run_rotation(self, trace):
+        class Completed:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        with TemporaryDirectory() as directory, patch(
+            "rotator.get_warp_bin", return_value="warp-cli"
+        ), patch("rotator.shutil.which", return_value="warp-cli"), patch(
+            "rotator.subprocess.run", return_value=Completed()
+        ), patch(
+            "rotator._wait_for_warp", return_value=trace
+        ), patch(
+            "rotator._ensure_warp_proxy_mode", return_value=True
+        ), patch(
+            "rotator.get_warp_proxies", return_value={"https": "socks5h://warp"}
+        ), patch(
+            "rotator.get_warp_ipv4", return_value=trace.get("ip")
+        ), patch(
+            "rotator.get_public_ip", return_value="1.2.3.4"
+        ), patch(
+            "rotator.get_ip_location",
+            return_value={"country": "X", "city": "Y", "flag": "🏳"},
+        ), patch(
+            "rotator.time.sleep"
+        ), patch(
+            "rotator.urlopen", side_effect=OSError("refused")
+        ), patch(
+            "rotator.get_next_proxy", return_value=None
+        ):
+            rotator.FLOW_LEASE_DB_PATH = Path(directory) / "missing.db"
+            return rotator.rotate_warp(reason="test")
+
+    def test_unchanged_ip_is_not_reported_as_success(self):
+        success = self._run_rotation({"ip": "1.2.3.4", "warp": "on", "colo": "FRA"})
+        self.assertFalse(success)
+        self.assertEqual(rotator.rotation_count, 0)
+        self.assertFalse(rotator.get_last_rotation()["success"])
+        self.assertEqual(rotator.get_last_rotation()["previous_ip"], "1.2.3.4")
+        self.assertIn("stayed", rotator.get_last_rotation()["error"])
+
+    def test_changed_warp_ip_is_reported_as_success(self):
+        success = self._run_rotation({"ip": "5.6.7.8", "warp": "on", "colo": "IST"})
+        self.assertTrue(success)
+        self.assertEqual(rotator.rotation_count, 1)
+        self.assertEqual(rotator._current_ip, "5.6.7.8")
+        self.assertTrue(rotator.get_last_rotation()["success"])
+        self.assertEqual(rotator.get_last_rotation()["new_ip"], "5.6.7.8")
+
+    def test_tunnel_down_does_not_satisfy_wait_for_warp(self):
+        with patch(
+            "rotator.get_warp_proxies", return_value={"https": "socks5h://warp"}
+        ), patch(
+            "rotator.get_cloudflare_trace", return_value={"ip": "5.6.7.8", "warp": "off"}
+        ), patch(
+            "rotator.time.sleep"
+        ), patch(
+            "rotator.time.time", side_effect=[0, 0, 0, 1]
+        ):
+            self.assertIsNone(rotator._wait_for_warp(1))
+
+    def test_warp_ipv6_uses_literal_trace_without_dns(self):
+        trace_text = "warp=on\nip=2a09:bac1:72a0:f00::3d6:6b\ncolo=IST\n"
+        with patch(
+            "rotator.get_warp_proxies", return_value={"https": "socks5h://warp"}
+        ), patch("rotator._get_text", return_value=trace_text) as get_text:
+            self.assertEqual(
+                rotator.get_warp_ipv6(), "2a09:bac1:72a0:f00::3d6:6b"
+            )
+            self.assertIn("[2606:4700:4700::1111]", get_text.call_args[0][0])
+
 
 
 if __name__ == "__main__":

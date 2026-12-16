@@ -10,6 +10,9 @@ services:
       - ./data:/app/data
       - ./proxies.txt:/app/data/proxies.txt:ro
     restart: unless-stopped
+    depends_on:
+      warp-rotator:
+        condition: service_healthy
     networks:
       - rotator-net
     environment:
@@ -18,15 +21,22 @@ services:
       - PROXY_LIST_FILE=/app/data/proxies.txt
       - PROXY_LIST=${PROXY_LIST:-}
       - WARP_ROTATOR_URL=http://warp-rotator:8001
+      # WARP exposes SOCKS5 on loopback inside warp-rotator; its entrypoint
+      # relays it on 40001. The proxy container uses that as its only egress,
+      # so a shared Docker bridge is no longer mistaken for a shared tunnel.
+      - WARP_PROXY_URL=socks5h://warp-rotator:40001
+      - CUSTOM_OUTBOUND_PROXY=socks5h://warp-rotator:40001
+      - REQUIRE_OUTBOUND_PROXY=1
       - CORS_ALLOW_ORIGINS=${CORS_ALLOW_ORIGINS:-http://127.0.0.1:8000,http://localhost:8000}
       - ROTATOR_TOKEN=${ROTATOR_TOKEN:-}
       - LOG_LEVEL=INFO
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 30s
-      timeout: 10s
+      # Fails when upstream would egress via the host IP or the tunnel is down.
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health/egress"]
+      interval: 60s
+      timeout: 25s
       retries: 3
-      start_period: 10s
+      start_period: 45s
 
   warp-rotator:
     build:
@@ -46,7 +56,12 @@ services:
     environment:
       - WARP_CHECK_ENDPOINT=https://opencode.ai
       - WARP_CHECK_INTERVAL=15
-      - WARP_ROTATION_INTERVAL=300
+      # Periodic rotation is disabled by default: re-registration can briefly
+      # drop the tunnel, and Cloudflare often reassigns the same IP. Rotation
+      # still happens on demand (quota 429, dashboard, ROTATE_ON_429).
+      - WARP_ROTATION_INTERVAL=0
+      - WARP_PROXY_PORT=40000
+      - WARP_PROXY_PUBLIC_PORT=40001
       - METRICS_DB_PATH=/app/data/metrics.db
       - PROXY_LIST_FILE=/app/data/proxies.txt
       - PROXY_LIST=${PROXY_LIST:-}
@@ -55,11 +70,12 @@ services:
       - ./data:/app/data
       - ./proxies.txt:/app/data/proxies.txt:ro
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      # Readiness, not just liveness: requires warp=on and a verified egress.
+      test: ["CMD", "curl", "-fsS", "http://localhost:8001/health/ready"]
       interval: 30s
-      timeout: 10s
+      timeout: 25s
       retries: 3
-      start_period: 15s
+      start_period: 60s
 
 networks:
   rotator-net:

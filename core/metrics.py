@@ -11,6 +11,7 @@ metrics: Dict[str, Any] = {
     "total_requests": 0,
     "successful_requests": 0,
     "rate_limited_requests": 0,
+    "quota_limited_requests": 0,
     "failed_requests": 0,
     "discovered_models_count": 0,
 }

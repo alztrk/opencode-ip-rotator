@@ -17,7 +17,9 @@ A modular, lightweight proxy server for OpenCode's free inference tier. It handl
 - **Protocol & TLS Compatibility:** Injects required OpenCode session headers, environment markers, and matches OpenSSL TLS 1.2 ciphers expected by upstream Cloudflare gates.
 - **Dynamic Model Discovery:** Periodically checks OpenCode's catalog and automatically exposes all free models (including `big-pickle`) without manual configuration.
 - **IP Rotation & Proxy Pool:** Rotates egress IPs via Cloudflare WARP or through a custom proxy pool defined in `proxies.txt`.
-- **Automatic OpenCode Limit Reset:** Watches for OpenCode free-tier usage limits (HTTP 429 / `FreeUsageLimitError`) and rotates your public IP via WARP the moment one is hit, giving you a fresh IP and a fresh free limit automatically.
+- **Verified Rotation:** A rotation is reported as successful only when the Cloudflare trace confirms `warp=on` *and* the public egress IP actually changed; unchanged IPs are recorded as failures.
+- **Independent Network Diagnostics:** The dashboard reports the host IP, proxy egress IP, WARP IPv4/IPv6, tunnel state, and the last rotation result separately, and flags direct (non-WARP) egress.
+- **Automatic OpenCode Limit Reset:** Watches for OpenCode free-tier usage limits (HTTP 429 / `FreeUsageLimitError`) and rotates your public IP via WARP the moment one is hit, giving you a fresh IP and a fresh free limit automatically. Generic throttles keep their `Retry-After` and do not trigger needless rotation.
 - **Stream Safety:** Protects active SSE streaming sessions from IP rotation interruptions until generation completes.
 - **Web Dashboard & Metrics:** Real-time web UI at `/dashboard` displaying token counts, verified public IP, active connections, and SQLite history.
 
@@ -64,6 +66,40 @@ opencode-ip-rotator/
    ```bash
    docker compose down
    ```
+
+#### How Docker routing works
+
+Sharing a Docker bridge network does **not** share an internet egress path.
+The proxy container therefore does not rely on `WARP_ROTATOR_URL` for routing:
+that URL only controls rotation.
+
+Instead:
+
+1. `warp-rotator` runs Cloudflare WARP in **proxy mode**. WARP exposes a
+   SOCKS5 listener on loopback (`127.0.0.1:40000`).
+2. The container entrypoint (`warp-entrypoint.sh`) relays that listener on
+   port `40001` of the internal `rotator-net` network. It is not published to
+   the host.
+3. `proxy-server` sets
+   `CUSTOM_OUTBOUND_PROXY=socks5h://warp-rotator:40001` and
+   `REQUIRE_OUTBOUND_PROXY=1`, so every upstream request is sent through the
+   WARP tunnel — or fails closed instead of silently using the host IP.
+4. `proxy-server` joins `warp-rotator` only after its
+   `/health/ready` probe confirms `warp=on`.
+
+If you add proxies to `proxies.txt` or set `PROXY_LIST`, those take priority
+over the WARP proxy for upstream requests.
+
+`docker compose ps` exposes the result through two readiness checks:
+
+```bash
+curl http://127.0.0.1:8001/health/ready   # WARP tunnel + verified egress
+curl http://127.0.0.1:8000/health/egress  # proxy egress is not direct
+```
+
+Both return HTTP 503 with the failing scope when traffic would bypass WARP.
+This works on Windows Docker Desktop as long as the `warp-rotator` container
+receives `privileged: true` and `/dev/net/tun` (already configured above).
 
 ### Method 2: Local Native Run (single command)
 
@@ -202,7 +238,8 @@ Requests rotate across the pool in round-robin order.
 | `/v1/models` | `GET` | Currently active free models with their full OpenCode catalog metadata |
 | `/dashboard` | `GET` | Web management dashboard |
 | `/metrics` | `GET` | Public IP, token metrics, and operational stats (JSON) |
-| `/health` | `GET` | Health check probe |
+| `/health` | `GET` | Liveness probe (service availability only) |
+| `/health/egress` | `GET` | Readiness probe: egress is not the direct host path (503 when it is) |
 
 ---
 
@@ -216,9 +253,62 @@ Requests rotate across the pool in round-robin order.
 | `STREAM_TIMEOUT` | `600` | Maximum timeout for upstream streaming requests |
 | `PROXY_LIST_FILE` | `data/proxies.txt` | Path to custom proxy pool file |
 | `CUSTOM_OUTBOUND_PROXY` | `""` | Single static outbound proxy URL |
-| `WARP_ROTATOR_URL` | `http://warp-rotator:8001` | Internal URL for the WARP rotator service |
+| `WARP_ROTATOR_URL` | `http://warp-rotator:8001` | Internal URL for the WARP rotator control API (not an egress route) |
+| `WARP_PROXY_URL` | `""` | SOCKS5 URL of the WARP listener (Docker Compose sets `socks5h://warp-rotator:40001`) |
+| `WARP_PROXY_PORT` | `40000` | Loopback SOCKS5 port used by `warp-cli mode proxy` |
+| `WARP_ROTATION_INTERVAL` | `300` (Compose: `0`) | Periodic rotation seconds; `0` disables it. Compose disables periodic churn and rotates on demand instead |
+| `WARP_REGISTRATION_ATTEMPTS` | `6` | Retries for `warp-cli registration new` after a transient Cloudflare API failure |
+| `WARP_REQUIRE_IP_CHANGE` | `1` | Only report a rotation as successful when the verified egress IP changed |
+| `REQUIRE_OUTBOUND_PROXY` | `0` (Compose: `1`) | Fail closed with HTTP 502 instead of direct egress when no outbound proxy exists |
+| `CUSTOM_OUTBOUND_PROXY` | `""` | Single static outbound proxy; used when `proxies.txt` / `PROXY_LIST` is empty |
 | `ROTATE_ON_429` | `1` | Trigger egress IP rotation and retry once on an upstream 429 (`0` disables) |
 | `ROTATE_ON_429_COOLDOWN` | `30` | Minimum seconds between rotation triggers from upstream 429s |
+| `ROTATE_ON_429_FAILURE_COOLDOWN` | `300` | Backoff after a rotation that did not verify a new IP (avoids tearing down WARP repeatedly) |
+
+---
+
+## Troubleshooting
+
+### Proxy IP still matches the host IP in Docker
+
+Check both readiness endpoints from the host:
+
+```bash
+curl -i http://127.0.0.1:8001/health/ready
+curl -i http://127.0.0.1:8000/health/egress
+```
+
+* `proxy-server` must log `Loaded ... proxies` **or** use the WARP SOCKS
+  fallback. If it logs `No outbound proxy configured`, the Compose
+  environment was not applied.
+* `WARP_PROXY_URL` must point at the relayed port (`40001` in Compose), while
+  `warp-rotator` itself uses loopback `40000`.
+* Do not publish or reuse port `40001` on the host.
+
+### Rotation says “failed” or “IP stayed”
+
+`warp-cli connect` succeeding only means the tunnel is up. Cloudflare may
+assign the same egress address again. The rotator now verifies the address
+through the tunnel and records `success: false` with the unchanged IP instead
+of claiming a successful rotation. This is expected and visible in the
+dashboard and in `last_rotation`.
+
+### The database previously logged `no such column: city`
+
+`init_db()` now runs an idempotent, transactional migration that adds the
+missing `ip_history.city` column without deleting existing rows. Concurrent
+container startup is serialized, so the proxy and rotator can both initialize
+the shared database safely.
+
+### HTTP 429 handling
+
+* `FreeUsageLimitError` / quota responses are treated as a per-IP free-tier
+  quota: the proxy rotates once and retries only after a verified IP change.
+* Generic throttles (`RateLimitError`, token-per-minute limits) do **not**
+  trigger rotation. Their `Retry-After` value is preserved on the response and
+  the proxy stops retrying so the provider's limits are respected.
+* Network failures return `upstream_connect_error` / HTTP 502, separate from
+  quota errors.
 
 ---
 

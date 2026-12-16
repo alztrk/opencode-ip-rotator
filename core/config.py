@@ -38,6 +38,19 @@ MODEL_DISCOVERY_INTERVAL = int(os.environ.get("MODEL_DISCOVERY_INTERVAL", "300")
 # was too tight; 600s default, override with STREAM_TIMEOUT.
 STREAM_TIMEOUT = int(os.environ.get("STREAM_TIMEOUT", "600"))
 WARP_ROTATOR_URL = os.environ.get("WARP_ROTATOR_URL", "http://warp-rotator:8001")
+# Cloudflare WARP can expose a local SOCKS5 proxy (`warp-cli mode proxy`).
+# In Docker the proxy-server container uses it as its only outbound path, so
+# sharing a bridge network is no longer mistaken for sharing the WARP tunnel.
+WARP_PROXY_URL = os.environ.get("WARP_PROXY_URL", "").strip()
+WARP_PROXY_PORT = int(os.environ.get("WARP_PROXY_PORT", "40000"))
+# Fail closed unless an outbound path is configured. Enabled by Docker Compose;
+# keep it off by default for native single-process runs.
+REQUIRE_OUTBOUND_PROXY = os.environ.get("REQUIRE_OUTBOUND_PROXY", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 METRICS_DB_PATH = Path(
     os.environ.get("METRICS_DB_PATH", str(DEFAULT_DATA_DIR / "metrics.db"))
 )

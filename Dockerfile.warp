@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y \
     dbus \
     net-tools \
     iproute2 \
+    socat \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip3 install --no-cache-dir curl_cffi "fastapi" "uvicorn[standard]"
@@ -30,16 +31,8 @@ COPY requirements.txt .
 RUN pip3 install --no-cache-dir -r requirements.txt
 
 COPY rotator.py .
+COPY warp-entrypoint.sh /app/entrypoint.sh
 
-RUN echo '#!/bin/bash\n\
-service dbus start\n\
-warp-svc &\n\
-sleep 3\n\
-for i in 1 2 3 4 5; do warp-cli --accept-tos registration new && break || sleep 2; done\n\
-warp-cli --accept-tos mode warp\n\
-warp-cli --accept-tos connect\n\
-sleep 3\n\
-exec python3 rotator.py\n\
-' > /app/entrypoint.sh && chmod +x /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
 
 ENTRYPOINT ["/app/entrypoint.sh"]

@@ -78,6 +78,51 @@ def proxy_pool_size() -> int:
         return len(_proxy_pool)
 
 
+def _configured_fallback_proxy() -> Optional[str]:
+    """Static outbound path used when the proxy pool is empty.
+
+    ``CUSTOM_OUTBOUND_PROXY`` wins; otherwise an explicit ``WARP_PROXY_URL``
+    (set by Docker Compose) is used so the proxy server egresses through the
+    WARP tunnel instead of the host adapter.
+    """
+    custom_proxy = os.environ.get("CUSTOM_OUTBOUND_PROXY", "").strip()
+    if custom_proxy:
+        return custom_proxy
+    from core.config import WARP_PROXY_URL
+
+    return WARP_PROXY_URL or None
+
+
+def get_diagnostic_proxy() -> Optional[Dict[str, str]]:
+    """Return the egress path without advancing the round-robin index.
+
+    Used by the dashboard/health probes; calling ``get_next_outbound_proxy``
+    here would rotate the pool on every page refresh.
+    """
+    load_proxy_list()
+    with _proxy_lock:
+        if _proxy_pool:
+            proxy_url = _proxy_pool[0]
+            return {"http": proxy_url, "https": proxy_url}
+
+    proxy_url = _configured_fallback_proxy()
+    if proxy_url:
+        return {"http": proxy_url, "https": proxy_url}
+
+    if not Path("/.dockerenv").exists():
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.3)
+                if s.connect_ex(("127.0.0.1", 40000)) == 0:
+                    return {
+                        "http": "socks5h://127.0.0.1:40000",
+                        "https": "socks5h://127.0.0.1:40000",
+                    }
+        except Exception:
+            pass
+    return None
+
+
 def get_next_outbound_proxy() -> Optional[Dict[str, str]]:
     global _proxy_index
     load_proxy_list()
@@ -87,7 +132,7 @@ def get_next_outbound_proxy() -> Optional[Dict[str, str]]:
             _proxy_index += 1
             return {"http": proxy_url, "https": proxy_url}
 
-    custom_proxy = os.environ.get("CUSTOM_OUTBOUND_PROXY", "").strip()
+    custom_proxy = _configured_fallback_proxy()
     if custom_proxy:
         return {"http": custom_proxy, "https": custom_proxy}
 
