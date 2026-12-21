@@ -1,30 +1,24 @@
-FROM python:3.11-slim
+# syntax=docker/dockerfile:1
 
-WORKDIR /app
+FROM rust:bookworm AS builder
 
-# Install system dependencies + Cloudflare WARP
-RUN apt-get update && apt-get install -y \
-    curl \
-    gnupg \
-    lsb-release \
-    && curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg \
-    && echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | tee /etc/apt/sources.list.d/cloudflare-client.list \
-    && apt-get update \
-    && apt-get install -y cloudflare-warp \
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY templates ./templates
+RUN cargo build --release --locked --bin opencode-ip-rotator
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python dependencies
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+WORKDIR /app
+COPY --from=builder /build/target/release/opencode-ip-rotator /usr/local/bin/opencode-ip-rotator
+RUN mkdir -p /app/data
 
-# Copy server code, packages, and templates
-COPY core/ ./core/
-COPY routes/ ./routes/
-COPY services/ ./services/
-COPY server.py .
-COPY rotator.py .
-COPY templates/ ./templates/
-
+ENV PORT=8000
 EXPOSE 8000
 
-CMD ["python", "server.py"]
+CMD ["opencode-ip-rotator", "proxy"]

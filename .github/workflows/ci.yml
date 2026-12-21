@@ -1,4 +1,4 @@
-name: Docker Build & Test CI
+name: Rust CI & Docker Compose Validation
 
 on:
   push:
@@ -7,26 +7,28 @@ on:
     branches: [ "master" ]
 
 jobs:
-  build-and-test:
+  test:
     runs-on: ubuntu-latest
 
     steps:
     - uses: actions/checkout@v4
 
-    - name: Set up Python 3.11
-      uses: actions/setup-python@v5
+    - name: Set up Rust
+      uses: dtolnay/rust-toolchain@stable
       with:
-        python-version: "3.11"
+        components: rustfmt, clippy
 
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt pytest httpx
+    - name: Cache Cargo registry and target
+      uses: Swatinem/rust-cache@v2
 
-    - name: Run automated tests
-      run: |
-        pytest
+    - name: Check formatting
+      run: cargo fmt --all -- --check
 
-    - name: Validate Docker Compose Configuration
-      run: |
-        docker compose config
+    - name: Run tests
+      run: cargo test --all-targets
+
+    - name: Build release binary
+      run: cargo build --release --locked
+
+    - name: Validate Docker Compose configuration
+      run: docker compose config

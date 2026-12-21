@@ -1,0 +1,71 @@
+[package]
+name = "opencode-ip-rotator"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Cloudflare WARP IP rotator and OpenCode-compatible proxy server"
+license = "MIT"
+repository = "https://github.com/alztrk/opencode-ip-rotator"
+
+[lib]
+name = "opencode_ip_rotator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "opencode-ip-rotator"
+path = "src/main.rs"
+
+[[bin]]
+name = "smoke-test"
+path = "src/bin/smoke.rs"
+
+[dependencies]
+anyhow = "1"
+async-stream = "0.3"
+axum = { version = "0.8", features = ["http1", "json", "tokio"] }
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures-util = "0.3"
+http = "1"
+httpdate = "1"
+prometheus = "0.13"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "socks",
+    "rustls-tls-manual-roots-no-provider",
+] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = [
+    "std",
+    "tls12",
+    "ring",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1"
+which = "7"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+wiremock = "0.6"
+
+[profile.release]
+lto = "thin"
+strip = true
