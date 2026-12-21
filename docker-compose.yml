@@ -8,7 +8,6 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - ./data:/app/data
-      - ./proxies.txt:/app/data/proxies.txt:ro
     restart: unless-stopped
     networks:
       - rotator-net
@@ -51,9 +50,9 @@ services:
       - PROXY_LIST_FILE=/app/data/proxies.txt
       - PROXY_LIST=${PROXY_LIST:-}
       - ROTATOR_TOKEN=${ROTATOR_TOKEN:-}
+      - LOG_LEVEL=INFO
     volumes:
       - ./data:/app/data
-      - ./proxies.txt:/app/data/proxies.txt:ro
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
       interval: 30s

@@ -1,0 +1,9 @@
+# Normalize line endings so shell scripts, Dockerfiles and Rust sources stay
+# usable on Windows checkouts and Linux containers.
+* text=auto eol=lf
+*.sh text eol=lf
+Dockerfile* text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.jpg binary
+*.png binary

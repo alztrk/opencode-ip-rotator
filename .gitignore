@@ -1,18 +1,13 @@
-# Python bytecode & cache
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
+# Rust build artifacts
+/target/
+**/*.rs.bk
 
 # Environments
-.venv/
-env/
-venv/
-ENV/
 .env
+.env.*
+!.env.example
 
-# Logs & Temp files
+# Logs & temp files
 *.log
 *.tmp
 
@@ -21,13 +16,9 @@ ENV/
 .idea/
 .DS_Store
 
-# Data & SQLite DB
+# Data & SQLite databases
 data/
 *.db
+*.db-shm
+*.db-wal
 proxies.txt
-
-# Cloned reference repos
-opencode-src/
-opencode-src-shallow/
-
-server.*
