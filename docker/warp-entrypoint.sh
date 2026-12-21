@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/sh
 # Start WARP inside the rotator container, register/connect, then run the
 # Rust rotator service (HTTP control API on port 8001 by default).
 mkdir -p /app/data

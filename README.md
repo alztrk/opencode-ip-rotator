@@ -1,9 +1,9 @@
 # OpenCode IP Rotator & Proxy Server (Rust)
 
-[![GitHub release](https://img.shields.io/github/v/release/alztrk/opencode-ip-rotator?style=flat-square&color=blue)](https://github.com/alztrk/opencode-ip-rotator)
-[![Docker](https://img.shields.io/badge/docker-compose-blue.svg?style=flat-square&logo=docker)](https://github.com/alztrk/opencode-ip-rotator)
+[![GitHub release](https://img.shields.io/github/v/release/ahmedtohamy1/opencode-ip-rotator-rust?style=flat-square&color=blue)](https://github.com/ahmedtohamy1/opencode-ip-rotator-rust)
+[![Docker](https://img.shields.io/badge/docker-compose-blue.svg?style=flat-square&logo=docker)](https://github.com/ahmedtohamy1/opencode-ip-rotator-rust)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](https://opensource.org/licenses/MIT)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85+-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89+-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org)
 
 A modular, lightweight proxy server and Cloudflare WARP IP rotator for OpenCode's
 free inference tier, written in Rust. It handles upstream protocol requirements,
@@ -81,7 +81,7 @@ opencode-ip-rotator/
 
 ### Requirements
 
-- Rust 1.85+ (stable toolchain, Cargo)
+- Rust 1.89+ (stable toolchain, Cargo)
 - Optional: Cloudflare WARP (`warp-cli`) for native IP rotation
 - Optional: Docker + Docker Compose for the container deployment
 

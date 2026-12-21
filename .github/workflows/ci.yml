@@ -5,6 +5,7 @@ on:
     branches: [ "master" ]
   pull_request:
     branches: [ "master" ]
+  workflow_dispatch:
 
 jobs:
   test:
@@ -24,8 +25,11 @@ jobs:
     - name: Check formatting
       run: cargo fmt --all -- --check
 
+    - name: Run Clippy
+      run: cargo clippy --all-targets --locked -- -D warnings
+
     - name: Run tests
-      run: cargo test --all-targets
+      run: cargo test --all-targets --locked
 
     - name: Build release binary
       run: cargo build --release --locked

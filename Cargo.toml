@@ -2,10 +2,10 @@
 name = "opencode-ip-rotator"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Cloudflare WARP IP rotator and OpenCode-compatible proxy server"
 license = "MIT"
-repository = "https://github.com/alztrk/opencode-ip-rotator"
+repository = "https://github.com/ahmedtohamy1/opencode-ip-rotator-rust"
 
 [lib]
 name = "opencode_ip_rotator"
