@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
+from routes import system as system_routes
 from routes.chat import _read_payload
 from server import app
 
@@ -132,3 +133,40 @@ class PayloadLimitTests(unittest.TestCase):
                 json={"model": "big-pickle", "messages": []},
             )
         self.assertEqual(resp.status_code, 200)
+
+
+class IpCacheTests(unittest.TestCase):
+    def setUp(self):
+        system_routes._ip_cache = None
+
+    def tearDown(self):
+        system_routes._ip_cache = None
+
+    def test_lookup_cached_within_ttl(self):
+        loc = {"country": "Testland", "countryCode": "TL"}
+        with (
+            patch("routes.system.get_public_ip", return_value="1.2.3.4") as ip_mock,
+            patch("routes.system.get_ip_location", return_value=loc) as loc_mock,
+            patch("routes.system.time.time", return_value=1000.0),
+        ):
+            first = system_routes._get_ip_and_location()
+            system_routes._get_ip_and_location()
+
+        self.assertEqual(first, ("1.2.3.4", loc))
+        self.assertEqual(ip_mock.call_count, 1)
+        self.assertEqual(loc_mock.call_count, 1)
+
+    def test_lookup_refreshed_after_ttl(self):
+        with (
+            patch("routes.system.get_public_ip", return_value="1.2.3.4") as ip_mock,
+            patch("routes.system.get_ip_location", return_value={}),
+            patch("routes.system.time.time") as time_mock,
+        ):
+            time_mock.return_value = 1000.0
+            system_routes._get_ip_and_location()
+            time_mock.return_value = 1010.0
+            system_routes._get_ip_and_location()
+            self.assertEqual(ip_mock.call_count, 1)
+            time_mock.return_value = 1016.0
+            system_routes._get_ip_and_location()
+            self.assertEqual(ip_mock.call_count, 2)

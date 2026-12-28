@@ -1,6 +1,8 @@
 import asyncio
 import json
+import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict
@@ -19,14 +21,26 @@ from rotator import get_ip_location, get_public_ip
 from services.discovery import get_discovered_models
 from services.proxy_pool import proxy_pool_size
 
+log = logging.getLogger("routes.system")
 router = APIRouter()
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent.parent / "templates"))
+
+_IP_CACHE_TTL = 15.0
+_ip_cache_lock = threading.Lock()
+_ip_cache: tuple[str | None, Dict[str, Any], float] | None = None
 
 
 def _get_ip_and_location():
     """Blocking external lookups; always call via asyncio.to_thread."""
+    global _ip_cache
+    now = time.time()
+    with _ip_cache_lock:
+        if _ip_cache is not None and now - _ip_cache[2] < _IP_CACHE_TTL:
+            return _ip_cache[0], _ip_cache[1]
     ip = get_public_ip()
     loc = get_ip_location(ip) if ip and ip != "Unknown" else {}
+    with _ip_cache_lock:
+        _ip_cache = (ip, loc, now)
     return ip, loc
 
 
@@ -38,7 +52,8 @@ def _get_warp_status() -> Dict[str, Any] | None:
         )
         with urlopen(request, timeout=2) as response:
             payload = json.loads(response.read().decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        log.error("WARP status lookup from %s failed: %s", WARP_ROTATOR_URL, exc)
         return None
     return payload if isinstance(payload, dict) else None
 
