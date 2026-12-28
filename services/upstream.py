@@ -778,9 +778,8 @@ def trigger_ip_rotation() -> bool:
         except Exception as exc:
             log.debug("In-process rotation fallback failed: %s", exc)
 
-    # All rotation methods failed: don't let the cooldown suppress the next attempt.
-    with _rotation_trigger_lock:
-        _last_rotation_trigger_at = 0.0
+    # All rotation methods failed: keep the cooldown timestamp so a burst of
+    # 429s does not stampede the rotator with failing attempts.
     return False
 
 

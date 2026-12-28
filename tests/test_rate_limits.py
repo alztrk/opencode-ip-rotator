@@ -238,6 +238,16 @@ class RotationTriggerTests(unittest.TestCase):
         ):
             self.assertFalse(upstream.trigger_ip_rotation())
 
+    def test_failed_rotation_respects_cooldown_on_immediate_retry(self):
+        with patch("urllib.request.urlopen", side_effect=OSError("refused")) as mock_open, patch(
+            "rotator.rotate_warp", return_value=False
+        ) as mock_rotate:
+            self.assertFalse(upstream.trigger_ip_rotation())
+            calls = mock_open.call_count
+            self.assertFalse(upstream.trigger_ip_rotation())
+            self.assertEqual(mock_open.call_count, calls)
+            mock_rotate.assert_called_once()
+
     def test_trigger_falls_back_to_inprocess_rotation(self):
         with patch("urllib.request.urlopen", side_effect=OSError("refused")), patch(
             "rotator.rotate_warp", return_value=True
