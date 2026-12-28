@@ -178,11 +178,14 @@ Or configure it as an Anthropic provider:
 
 If you have residential or datacenter proxies, you can route upstream requests through them:
 
-1. Add your proxies to `proxies.txt` (one per line):
+1. Add your proxies to `data/proxies.txt` (one per line; override path with `PROXY_LIST_FILE`):
    ```text
    http://username:password@proxy1.example.com:8080
    socks5://proxy2.example.com:1080
    ```
+
+   A root-level `proxies.txt` is also read as a fallback when running natively.
+   This fallback does not work inside Docker: the proxy container mounts only `./data`.
 
 2. Or set the `PROXY_LIST` environment variable:
    ```bash
@@ -210,23 +213,60 @@ Requests rotate across the pool in round-robin order.
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `PORT` | `8000` | Port for the proxy server |
+| `OPENCODE_ZEN_TARGET_BASE` | `https://opencode.ai/inference/openai/v1` | OpenAI-compatible upstream base URL |
+| `OPENCODE_ANTHROPIC_URL` | `https://opencode.ai/inference/anthropic/v1/messages` | Anthropic-compatible upstream URL |
+| `OPENCODE_MODELS_URL` | `https://opencode.ai/inference/v1/models` | Free-model catalog URL |
+| `OPENCODE_CLIENT_NAME` | `cli` | Client identity name sent upstream |
+| `OPENCODE_CLIENT_VERSION` | `2.5.1` | Client version sent upstream |
+| `OPENCODE_CLIENT_CHANNEL` | `latest` | Client release channel sent upstream |
+| `OPENCODE_FREE_WORKSPACE` | `/workspace` | Workspace marker injected into free-tier requests |
 | `DEFAULT_MODEL` | `big-pickle` | Fallback model if omitted by the client |
+| `OPENCODE_DEFAULT_MODEL` | `""` | Non-empty value overrides `DEFAULT_MODEL` |
 | `MODEL_DISCOVERY_INTERVAL` | `300` | Interval in seconds to refresh free models |
 | `STREAM_TIMEOUT` | `600` | Maximum timeout for upstream streaming requests |
-| `PROXY_LIST_FILE` | `data/proxies.txt` | Path to custom proxy pool file |
-| `CUSTOM_OUTBOUND_PROXY` | `""` | Single static outbound proxy URL |
-| `WARP_ROTATOR_URL` | `http://warp-rotator:8001` | Internal URL for the WARP rotator service |
+| `STREAM_READ_WORKERS` | `8` | Thread pool size for streaming reads |
 | `ROTATE_ON_429` | `1` | Trigger egress IP rotation and retry once on an upstream 429 (`0` disables) |
 | `ROTATE_ON_429_COOLDOWN` | `30` | Minimum seconds between rotation triggers from upstream 429s |
+| `HOST` | `127.0.0.1` | Bind address for the proxy and rotator HTTP endpoints |
+| `PORT` | `8000` | Port for the proxy server |
+| `LOG_LEVEL` | `INFO` | Proxy server log level |
+| `CORS_ALLOW_ORIGINS` | `""` | Comma-separated browser origins; empty disables cross-origin access |
+| `METRICS_DB_PATH` | `data/metrics.db` | SQLite metrics DB path (Docker: `/app/data/metrics.db`) |
+| `PROXY_LIST_FILE` | `data/proxies.txt` | Path to custom proxy pool file |
+| `PROXY_LIST` | `""` | Comma-separated proxy URLs; read alongside `proxies.txt` |
+| `CUSTOM_OUTBOUND_PROXY` | `""` | Single static outbound proxy URL |
+| `REQUIRE_OUTBOUND_PROXY` | `0` | Fail closed when no outbound proxy is available (`1`/`true`/`yes`) |
+| `WARP_ROTATOR_URL` | `http://warp-rotator:8001` | Internal URL for the WARP rotator service |
+| `WARP_CHECK_ENDPOINT` | `https://opencode.ai` | Connectivity check URL through WARP |
+| `WARP_CHECK_INTERVAL` | `15` | Seconds between WARP health checks |
+| `WARP_ROTATION_INTERVAL` | `300` | Seconds between periodic WARP rotations |
+| `WARP_RETRY_DELAY` | `3` | Base retry delay in seconds for WARP operations |
+| `WARP_MAX_RETRIES` | `5` | Maximum retries for WARP operations |
+| `AUTO_RECYCLE_THRESHOLD` | `50` | Failed health checks before recycling WARP |
+| `LOG_FORMAT` | `text` | Rotator log format (`text` or `json`) |
+| `ROTATOR_TOKEN` | `""` | Shared secret for the rotator HTTP control endpoint; empty = open access |
+| `LIMIT_WATCHDOG_INTERVAL` | `3` | Seconds between rate-limit counter polls in `main.py` |
+| `PROXY_URL` | `http://127.0.0.1:8000` | Target URL for the `test.py` smoke test |
+
+---
+
+## External IP & Geo Lookups (Privacy)
+
+Public IP and location display performs outbound requests to third-party services:
+
+- Public IP lookup: `api.ipify.org` (ipify), `ifconfig.me`, `api4.my-ip.io`, `httpbin.org/ip`
+- IP geolocation: `ip-api.com` (country, city, and flag for the displayed IP)
+
+These hosts receive the queried IP address (the proxy's public egress IP, or a proxy IP) and may log requests. They are contacted when IP/location data is fetched (for example by the dashboard and `/metrics`). Disable or firewall these lookups if you do not want IP information sent to third parties.
 
 ---
 
 ## Testing
 
-Run unit and integration tests:
+Install test dependencies, then run unit and integration tests:
 
 ```bash
+pip install -r requirements.txt pytest httpx
 pytest
 ```
 
