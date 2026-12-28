@@ -268,5 +268,22 @@ class FlowLeaseDbTests(unittest.TestCase):
                 db.METRICS_DB_PATH = original
 
 
+class RotatorAuthTests(unittest.TestCase):
+    def test_empty_expected_allows(self):
+        self.assertTrue(rotator._rotator_authorized("", None))
+        self.assertTrue(rotator._rotator_authorized("", "anything"))
+
+    def test_matching_token_true(self):
+        self.assertTrue(rotator._rotator_authorized("s3cret", "s3cret"))
+
+    def test_mismatch_false(self):
+        self.assertFalse(rotator._rotator_authorized("s3cret", "wrong"))
+        self.assertFalse(rotator._rotator_authorized("s3cret", None))
+
+    def test_non_ascii_safe(self):
+        self.assertTrue(rotator._rotator_authorized("tøken-é", "tøken-é"))
+        self.assertFalse(rotator._rotator_authorized("tøken-é", "tøken-e"))
+
+
 if __name__ == "__main__":
     unittest.main()

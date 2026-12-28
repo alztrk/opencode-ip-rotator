@@ -1,4 +1,5 @@
 import ctypes
+import hmac
 import json
 import logging
 import os
@@ -138,6 +139,13 @@ FLOW_LEASE_DB_PATH = Path(os.environ.get("METRICS_DB_PATH", str(DEFAULT_DATA_DIR
 # -----------------------------------------------------------------------------
 # Helpers
 # -----------------------------------------------------------------------------
+def _rotator_authorized(expected: str, provided: Optional[str]) -> bool:
+    """Constant-time token check; unset expected token means open access."""
+    if not expected:
+        return True
+    return hmac.compare_digest(expected.encode(), (provided or "").encode())
+
+
 def has_active_flow_leases() -> bool:
     """Read proxy-owned stream leases from the shared metrics database."""
     if not FLOW_LEASE_DB_PATH.exists():
@@ -524,7 +532,7 @@ def start_rotator_http_server():
             # If ROTATOR_TOKEN is configured, require it (the proxy sends it
             # as X-Rotator-Token). Unset = open, for trusted docker networks.
             expected = os.environ.get("ROTATOR_TOKEN", "").strip()
-            if expected and request.headers.get("x-rotator-token") != expected:
+            if not _rotator_authorized(expected, request.headers.get("x-rotator-token")):
                 return JSONResponse(status_code=403, content={"status": "forbidden"})
             success = rotate_warp(reason="Remote HTTP Dashboard Trigger")
             return {"status": "success" if success else "failed", "verified_ip": _current_ip}
