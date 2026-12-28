@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from core.config import CORS_ALLOW_ORIGINS
+from core.config import CORS_ALLOW_ORIGINS, HOST
 from core.db import init_db
 from routes.chat import router as chat_router
 from routes.models import router as models_router
@@ -55,4 +55,4 @@ if __name__ == "__main__":
     import uvicorn
 
     port = int(os.environ.get("PORT", "8000"))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    uvicorn.run(app, host=HOST, port=port)
