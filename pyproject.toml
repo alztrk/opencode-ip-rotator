@@ -3,6 +3,17 @@ name = "opencode-ip-rotator"
 version = "1.0.0"
 description = "Cloudflare WARP IP rotator with health monitoring for opencode"
 requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.100.0",
+    "uvicorn[standard]>=0.20.0",
+    "pydantic>=2.0.0",
+    "curl_cffi>=0.7.0",
+    "jinja2>=3.0.0",
+    "prometheus-client>=0.19.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27"]
 
 [build-system]
 requires = ["setuptools"]
