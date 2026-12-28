@@ -590,7 +590,8 @@ def _raw_body(response) -> object:
             continue
         try:
             result = method() if reader == "read" else b"".join(method())
-        except Exception:
+        except Exception as exc:
+            log.error("Failed reading raw response body via %s: %s", reader, exc)
             continue
         if result:
             return result
@@ -606,20 +607,24 @@ def response_payload(
     if raw:
         try:
             return json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError) as exc:
+            log.error("Failed parsing raw response body as JSON: %s", exc)
             pass
     try:
         return response.json()
-    except Exception:
+    except Exception as exc:
+        log.error("Failed parsing response.json(): %s", exc)
         pass
     try:
         body = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else (raw or "")
-    except Exception:
+    except Exception as exc:
+        log.error("Failed decoding raw response body: %s", exc)
         body = ""
     if not body:
         try:
             body = response.text
-        except Exception:
+        except Exception as exc:
+            log.error("Failed reading response.text: %s", exc)
             body = ""
     return {"error": {"type": error_type, "message": body or default_message}}
 
@@ -1261,11 +1266,13 @@ def _close_upstream(response, session) -> None:
     """
     try:
         response.close()
-    except Exception:
+    except Exception as exc:
+        log.error("Failed closing upstream response: %s", exc)
         pass
     try:
         session.close()
-    except Exception:
+    except Exception as exc:
+        log.error("Failed closing upstream session: %s", exc)
         pass
 
 
@@ -1455,7 +1462,8 @@ async def forward_upstream_request(
                 # first chunk merely contains the word "error".
                 try:
                     err_json = json.loads(raw_text)
-                except Exception:
+                except Exception as exc:
+                    log.error("Failed parsing first stream chunk as JSON: %s", exc)
                     err_json = None
                 err_exc = (
                     error_to_exception(err_json)
