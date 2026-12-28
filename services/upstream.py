@@ -1427,26 +1427,36 @@ async def forward_upstream_request(
         loop = asyncio.get_running_loop()
         line_iter = response.iter_lines()
 
-        def peek_first_line():
+        def peek_lines():
+            """Collect the opening SSE lines so an error frame can be returned
+            as a real HTTP error instead of a 200 stream."""
+            peeked = []
             try:
-                for line in line_iter:
-                    if line:
-                        return line
-                return None
+                for _ in range(4):
+                    line = next(line_iter, None)
+                    if line is None:
+                        break
+                    peeked.append(line)
+                    if not line.strip():
+                        break
+                    payload = parse_sse_line(line)
+                    if payload and error_to_exception(payload):
+                        break
+                return peeked
             except Exception as e:
                 return e
 
-        first_line = await loop.run_in_executor(_get_stream_executor(), peek_first_line)
-        if isinstance(first_line, Exception):
+        peeked_lines = await loop.run_in_executor(_get_stream_executor(), peek_lines)
+        if isinstance(peeked_lines, Exception):
             release_flow_lease(lease_id)
             _close_upstream(response, session)
-            log.error("Upstream stream error: %s", first_line)
+            log.error("Upstream stream error: %s", peeked_lines)
             return JSONResponse(
                 status_code=502,
                 content={"error": {"message": "Stream error from upstream.", "code": 502}},
             )
 
-        if first_line is None:
+        if not peeked_lines:
             release_flow_lease(lease_id)
             _close_upstream(response, session)
             return JSONResponse(
@@ -1454,35 +1464,26 @@ async def forward_upstream_request(
                 content={"error": {"message": "Empty response from upstream.", "code": 502}},
             )
 
-        if first_line:
-            raw_text = first_line.decode("utf-8", errors="ignore").strip()
-            if raw_text.startswith("{") and ("FreeUsageLimitError" in raw_text or "error" in raw_text):
-                # Only treat as an error if it actually parses as a known
-                # upstream error; otherwise it is a healthy stream whose
-                # first chunk merely contains the word "error".
-                try:
-                    err_json = json.loads(raw_text)
-                except Exception as exc:
-                    log.error("Failed parsing first stream chunk as JSON: %s", exc)
-                    err_json = None
-                err_exc = (
-                    error_to_exception(err_json)
-                    if isinstance(err_json, dict) and "error" in err_json
-                    else None
-                )
+        first_line = peeked_lines[0]
+        err_exc = None
+        for line in peeked_lines:
+            payload = parse_sse_line(line) if line else None
+            if isinstance(payload, dict):
+                err_exc = error_to_exception(payload)
                 if err_exc:
-                    release_flow_lease(lease_id)
-                    _close_upstream(response, session)
-                    return upstream_error_response(err_exc)
-                log.debug("First stream chunk looks like an error but did not classify; passing through.")
+                    break
+        if err_exc:
+            release_flow_lease(lease_id)
+            _close_upstream(response, session)
+            return upstream_error_response(err_exc)
 
         async def stream_with_first():
             prom_active_flows.inc()
             last_lease_renewal = time.time()
             try:
                 framer = _SseFramer()
-                if first_line:
-                    frame = framer.feed(first_line)
+                for line in peeked_lines:
+                    frame = framer.feed(line)
                     if frame:
                         yield frame
                 while True:

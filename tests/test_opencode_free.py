@@ -430,6 +430,100 @@ class SseReframeTests(unittest.TestCase):
         self.assertIsNone(framer.feed(b""))
 
 
+class StreamFirstFrameErrorTests(unittest.TestCase):
+    class _Request:
+        headers = {}
+
+    class _Resp:
+        status_code = 200
+        headers = {}
+
+        def __init__(self, lines):
+            self._lines = [line.encode("utf-8") if isinstance(line, str) else line for line in lines]
+            self.closed = False
+
+        def iter_lines(self):
+            yield from self._lines
+
+        def close(self):
+            self.closed = True
+
+    class _Session:
+        def __init__(self, resp):
+            self._resp = resp
+
+        def post(self, *args, **kwargs):
+            return self._resp
+
+        def close(self):
+            pass
+
+    def _forward(self, lines, consume=False):
+        import asyncio
+
+        from unittest.mock import patch
+
+        resp = self._Resp(lines)
+
+        async def run():
+            result = await free_tier.forward_upstream_request(
+                "chat",
+                "https://example.invalid/chat",
+                {"model": "m", "stream": True},
+                self._Request(),
+                client_wants_stream=True,
+            )
+            if not consume:
+                return result
+            chunks = []
+            async for chunk in result.body_iterator:
+                chunks.append(chunk)
+            return result, b"".join(chunks)
+
+        with patch.object(free_tier, "get_discovered_models", return_value=[]), patch.object(
+            free_tier, "get_default_model", return_value="m"
+        ), patch.object(free_tier, "get_next_outbound_proxy", return_value=None), patch.object(
+            free_tier, "create_upstream_session", return_value=self._Session(resp)
+        ), patch.object(free_tier, "acquire_flow_lease", return_value=True), patch.object(
+            free_tier, "release_flow_lease"
+        ), patch.object(free_tier, "trigger_ip_rotation", return_value=False):
+            return asyncio.run(run())
+
+    def test_first_line_free_usage_limit_returns_429(self):
+        result = self._forward(
+            [sse({"error": {"type": "FreeUsageLimitError", "message": "quota"}})]
+        )
+        self.assertEqual(result.status_code, 429)
+
+    def test_event_error_then_data_returns_429(self):
+        result = self._forward(
+            [
+                "event: error",
+                sse({"error": {"type": "RateLimitError", "message": "slow down"}}),
+            ]
+        )
+        self.assertEqual(result.status_code, 429)
+
+    def test_healthy_stream_passes_both_chunks(self):
+        result, body = self._forward(
+            [
+                sse({"choices": [{"delta": {"content": "Hi"}}]}),
+                sse({"choices": [{"delta": {"content": " there"}}]}),
+            ],
+            consume=True,
+        )
+        self.assertIsInstance(result, free_tier.StreamingResponse)
+        self.assertEqual(result.status_code, 200)
+        self.assertIn(b"Hi", body)
+        self.assertIn(b" there", body)
+
+    def test_raw_json_error_line_returns_429(self):
+        result = self._forward(
+            [json.dumps({"error": {"type": "FreeUsageLimitError", "message": "quota"}})]
+        )
+        self.assertEqual(result.status_code, 429)
+
+
 class AnthropicHeadersTests(unittest.TestCase):
     class Request:
         def __init__(self, headers):
