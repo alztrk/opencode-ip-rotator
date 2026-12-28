@@ -55,7 +55,8 @@ def load_proxy_list(force: bool = False) -> None:
             if proxy_file.exists():
                 try:
                     mtime = proxy_file.stat().st_mtime
-                except OSError:
+                except OSError as exc:
+                    log.error("Failed to stat proxy file %s: %s", proxy_file, exc)
                     continue
                 current_mtimes[proxy_file] = mtime
                 if _last_proxy_mtimes.get(proxy_file) != mtime:
@@ -177,15 +178,15 @@ def get_public_ip() -> Optional[str]:
         resp = cffi_requests.get("https://api.ipify.org?format=json", impersonate="chrome124", timeout=5)
         if resp.status_code == 200:
             return resp.json().get("ip")
-    except Exception:
-        pass
+    except Exception as exc:
+        log.error("curl_cffi ipify lookup failed: %s", exc)
     try:
         from curl_cffi import requests as cffi_requests
         resp = cffi_requests.get("https://ifconfig.me/ip", impersonate="chrome124", timeout=5)
         if resp.status_code == 200:
             return resp.text.strip()
-    except Exception:
-        pass
+    except Exception as exc:
+        log.error("curl_cffi ifconfig lookup failed: %s", exc)
     # Fallback: plain urllib (no TLS impersonation needed for IP lookup)
     for url in [
         "https://api.ipify.org?format=json",
@@ -201,7 +202,8 @@ def get_public_ip() -> Optional[str]:
                 ip = data.get("ip") or data.get("origin")
                 if ip:
                     return ip.split(",")[0].strip()
-        except Exception:
+        except Exception as exc:
+            log.error("Public IP lookup failed for %s: %s", url, exc)
             continue
     return None
 
@@ -215,14 +217,14 @@ def get_public_ip_via_proxy(proxy: Dict[str, str]) -> Optional[str]:
             ip = resp.json().get("ip")
             if ip:
                 return ip
-    except Exception:
-        pass
+    except Exception as exc:
+        log.error("Proxy IP lookup via ipify failed: %s", exc)
     try:
         resp = requests.get("https://ifconfig.me/ip", impersonate="chrome124", timeout=10, proxies=proxy)
         if resp.status_code == 200:
             return resp.text.strip() or None
-    except Exception:
-        pass
+    except Exception as exc:
+        log.error("Proxy IP lookup via ifconfig failed: %s", exc)
     return None
 
 
@@ -248,8 +250,8 @@ def get_ip_location(ip: str) -> Dict[str, str]:
                 "city": data.get("city", ""),
                 "flag": flag
             }
-    except Exception:
-        pass
+    except Exception as exc:
+        log.error("IP location lookup failed for %s: %s", ip, exc)
     return {"country": "Unknown", "countryCode": "UN", "flag": "🌐"}
 
 def is_admin() -> bool:
@@ -257,7 +259,8 @@ def is_admin() -> bool:
         return True
     try:
         return ctypes.windll.shell32.IsUserAnAdmin() != 0
-    except Exception:
+    except Exception as exc:
+        log.error("Admin privilege check failed: %s", exc)
         return False
 
 def elevate() -> None:
@@ -406,8 +409,8 @@ def rotate_warp(reason: str = "Triggered") -> bool:
                                 _current_ip = res_data.get("verified_ip", _current_ip)
                                 log.info(f"Rotation via remote rotator service ({endpoint}) successful. Verified IP: {_current_ip}")
                                 return True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.error("Remote rotator endpoint %s failed: %s", endpoint, exc)
 
             # Try proxy rotation as final fallback
             log.warning("WARP and remote rotator unavailable. Attempting proxy rotation...")
