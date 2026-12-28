@@ -38,7 +38,8 @@ def load_proxy_list(force: bool = False) -> None:
             if p_file.exists():
                 try:
                     mtime = p_file.stat().st_mtime
-                except OSError:
+                except OSError as exc:
+                    log.error("Error stating proxy file %s: %s", p_file, exc)
                     continue
                 current_mtimes[p_file] = mtime
                 if _last_proxy_mtimes.get(p_file) != mtime:
@@ -100,8 +101,8 @@ def get_next_outbound_proxy() -> Optional[Dict[str, str]]:
                         "http": "socks5://127.0.0.1:40000",
                         "https": "socks5://127.0.0.1:40000",
                     }
-        except Exception:
-            pass
+        except Exception as exc:
+            log.error("Local SOCKS probe failed: %s", exc)
 
     log.warning(
         "No outbound proxy configured; upstream request will egress via the "
