@@ -400,5 +400,35 @@ class StreamAggregationTests(unittest.TestCase):
         self.assertEqual(result["output_text"], "Hi")
 
 
+class SseReframeTests(unittest.TestCase):
+    def test_multiline_event_emitted_on_blank_line(self):
+        framer = free_tier._SseFramer()
+        self.assertIsNone(framer.feed(b"event: message_start"))
+        self.assertIsNone(framer.feed(b"data: {\"type\":\"message_start\"}"))
+        self.assertEqual(
+            framer.feed(b""),
+            b'event: message_start\ndata: {"type":"message_start"}\n\n',
+        )
+
+    def test_single_data_line_frame(self):
+        framer = free_tier._SseFramer()
+        self.assertEqual(framer.feed(b"data: hello"), None)
+        self.assertEqual(framer.feed(b""), b"data: hello\n\n")
+
+    def test_comments_and_unknown_lines_preserved(self):
+        framer = free_tier._SseFramer()
+        self.assertIsNone(framer.feed(b": keepalive"))
+        self.assertIsNone(framer.feed(b"retry: 1000"))
+        self.assertIsNone(framer.feed(b"data: x"))
+        self.assertEqual(
+            framer.feed(b""),
+            b": keepalive\nretry: 1000\ndata: x\n\n",
+        )
+
+    def test_blank_line_without_buffered_lines_returns_none(self):
+        framer = free_tier._SseFramer()
+        self.assertIsNone(framer.feed(b""))
+
+
 if __name__ == "__main__":
     unittest.main()

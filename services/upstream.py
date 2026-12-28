@@ -1226,6 +1226,31 @@ def _bumped_user_agent() -> str:
     return f"opencode/{OPENCODE_CHANNEL}/{major}.{minor + 1}.0/{OPENCODE_CLIENT_NAME}"
 
 
+class _SseFramer:
+    """Reassemble SSE lines into complete event frames terminated by a blank line.
+
+    Upstream ``iter_lines()`` strips newlines, so forwarding each line on its
+    own with ``\\n\\n`` turns multi-line events (``event:`` + ``data:``) into
+    separate, invalid SSE events. Buffer lines and emit them together.
+    """
+
+    def __init__(self) -> None:
+        self._lines: List[bytes] = []
+
+    def feed(self, line: bytes) -> Optional[bytes]:
+        if not line.strip():
+            return self.flush()
+        self._lines.append(line)
+        return None
+
+    def flush(self) -> Optional[bytes]:
+        if not self._lines:
+            return None
+        frame = b"\n".join(self._lines) + b"\n\n"
+        self._lines = []
+        return frame
+
+
 def _close_upstream(response, session) -> None:
     """Close both the response (stream clone handle) and the session.
 
@@ -1446,8 +1471,11 @@ async def forward_upstream_request(
             prom_active_flows.inc()
             last_lease_renewal = time.time()
             try:
+                framer = _SseFramer()
                 if first_line:
-                    yield first_line + b"\n\n"
+                    frame = framer.feed(first_line)
+                    if frame:
+                        yield frame
                 while True:
                     line = await loop.run_in_executor(
                         _get_stream_executor(), lambda: next(line_iter, None)
@@ -1459,10 +1487,12 @@ async def forward_upstream_request(
                     if time.time() - last_lease_renewal > 30:
                         acquire_flow_lease(lease_id, STREAM_TIMEOUT + 60)
                         last_lease_renewal = time.time()
-                    if line:
-                        yield line + b"\n\n"
-                    else:
-                        yield b"\n"
+                    frame = framer.feed(line)
+                    if frame:
+                        yield frame
+                trailing = framer.flush()
+                if trailing:
+                    yield trailing
             finally:
                 prom_active_flows.dec()
                 release_flow_lease(lease_id)
