@@ -1494,7 +1494,7 @@ async def forward_upstream_request(
                     # Renew the lease so slow/backpressured streams are not
                     # rotated mid-flight once the initial TTL expires.
                     if time.time() - last_lease_renewal > 30:
-                        acquire_flow_lease(lease_id, STREAM_TIMEOUT + 60)
+                        await asyncio.to_thread(acquire_flow_lease, lease_id, STREAM_TIMEOUT + 60)
                         last_lease_renewal = time.time()
                     frame = framer.feed(line)
                     if frame:
