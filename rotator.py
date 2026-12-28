@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 # -----------------------------------------------------------------------------
 # Configuration
 # -----------------------------------------------------------------------------
+HOST = os.environ.get("HOST", "127.0.0.1")
 CHECK_ENDPOINT = os.environ.get("WARP_CHECK_ENDPOINT", "https://opencode.ai")
 CHECK_INTERVAL = int(os.environ.get("WARP_CHECK_INTERVAL", "15"))
 PERIODIC_ROTATION_INTERVAL = int(os.environ.get("WARP_ROTATION_INTERVAL", "300"))
@@ -533,7 +534,7 @@ def start_rotator_http_server():
             return {"current_ip": _current_ip, "rotations": rotation_count, "history": ip_history}
 
         _http_server_started = True
-        uvicorn.run(rotator_app, host="0.0.0.0", port=8001, log_level="warning")
+        uvicorn.run(rotator_app, host=HOST, port=8001, log_level="warning")
     except Exception as e:
         log.error(f"Failed to start rotator HTTP listener: {e}")
 
