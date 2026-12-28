@@ -430,5 +430,42 @@ class SseReframeTests(unittest.TestCase):
         self.assertIsNone(framer.feed(b""))
 
 
+class AnthropicHeadersTests(unittest.TestCase):
+    class Request:
+        def __init__(self, headers):
+            self.headers = headers
+
+    def build(self, headers):
+        request = self.Request(headers)
+        return free_tier.build_upstream_headers(request, "anthropic_messages")
+
+    def test_public_api_key_and_default_version(self):
+        headers = self.build({"x-api-key": "client-secret"})
+        self.assertEqual(headers["x-api-key"], "public")
+        self.assertEqual(headers["anthropic-version"], "2023-06-01")
+
+    def test_forwards_allowlisted_anthropic_headers(self):
+        headers = self.build(
+            {
+                "Anthropic-Version": "2024-01-01",
+                "anthropic-beta": "prompt-caching-2024-07-31",
+            }
+        )
+        self.assertEqual(headers["anthropic-version"], "2024-01-01")
+        self.assertEqual(headers["anthropic-beta"], "prompt-caching-2024-07-31")
+
+    def test_drops_arbitrary_anthropic_header(self):
+        headers = self.build({"anthropic-foo": "bar"})
+        self.assertNotIn("anthropic-foo", headers)
+
+    def test_rejects_header_values_with_cr_or_lf(self):
+        for bad in ("ok\rInjected: 1", "ok\nInjected: 1"):
+            headers = self.build(
+                {"anthropic-beta": bad, "anthropic-version": bad}
+            )
+            self.assertNotIn("anthropic-beta", headers)
+            self.assertEqual(headers["anthropic-version"], "2023-06-01")
+
+
 if __name__ == "__main__":
     unittest.main()

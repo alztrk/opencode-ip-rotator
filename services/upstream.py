@@ -196,17 +196,18 @@ def build_upstream_headers(raw_request: Request, endpoint: str) -> Dict[str, str
     if client_project and "\n" not in client_project and "\r" not in client_project:
         headers["x-opencode-project"] = client_project
 
-    if endpoint == "messages":
+    if endpoint in ("messages", "anthropic_messages"):
         # Never forward the client's own API key/token to the free-tier
         # upstream; it authenticates as the public free tier like chat does.
         headers["x-api-key"] = "public"
-        headers["anthropic-version"] = raw_request.headers.get(
-            "anthropic-version", "2023-06-01"
-        )
         for key, value in raw_request.headers.items():
             lower = key.lower()
-            if lower.startswith("anthropic-"):
-                headers[lower] = value
+            if lower not in ("anthropic-version", "anthropic-beta"):
+                continue
+            if not isinstance(value, str) or "\r" in value or "\n" in value:
+                continue
+            headers[lower] = value
+        headers.setdefault("anthropic-version", "2023-06-01")
 
     return headers
 
