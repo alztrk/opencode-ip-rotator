@@ -27,30 +27,34 @@ templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent.parent
 
 _IP_CACHE_TTL = 15.0
 _ip_cache_lock = threading.Lock()
-_ip_cache: tuple[str | None, Dict[str, Any], float] | None = None
+_ip_cache: tuple[str | None, Dict[str, Any], float, str] | None = None
 
 
-def _monotonic_now() -> float:
-    """Cache clock that includes suspend time where supported (Linux BOOTTIME)."""
+def _cache_clock() -> tuple[float, str]:
+    """Return (now, source); BOOTTIME includes suspend time where supported."""
     if hasattr(time, "CLOCK_BOOTTIME"):
         try:
-            return time.clock_gettime(time.CLOCK_BOOTTIME)
+            return time.clock_gettime(time.CLOCK_BOOTTIME), "boottime"
         except OSError as exc:
             log.warning("CLOCK_BOOTTIME unavailable; falling back to monotonic: %s", exc)
-    return time.monotonic()
+    return time.monotonic(), "monotonic"
 
 
 def _get_ip_and_location():
     """Blocking external lookups; always call via asyncio.to_thread."""
     global _ip_cache
-    now = _monotonic_now()
+    now, source = _cache_clock()
     with _ip_cache_lock:
-        if _ip_cache is not None and now - _ip_cache[2] < _IP_CACHE_TTL:
+        if (
+            _ip_cache is not None
+            and _ip_cache[3] == source
+            and now - _ip_cache[2] < _IP_CACHE_TTL
+        ):
             return _ip_cache[0], _ip_cache[1]
     ip = get_public_ip()
     loc = get_ip_location(ip) if ip and ip != "Unknown" else {}
     with _ip_cache_lock:
-        _ip_cache = (ip, loc, now)
+        _ip_cache = (ip, loc, now, source)
     return ip, loc
 
 

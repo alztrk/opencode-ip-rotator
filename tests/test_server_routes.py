@@ -147,7 +147,7 @@ class IpCacheTests(unittest.TestCase):
         with (
             patch("routes.system.get_public_ip", return_value="1.2.3.4") as ip_mock,
             patch("routes.system.get_ip_location", return_value=loc) as loc_mock,
-            patch("routes.system._monotonic_now", return_value=1000.0),
+            patch("routes.system._cache_clock", return_value=(1000.0, "boottime")),
         ):
             first = system_routes._get_ip_and_location()
             system_routes._get_ip_and_location()
@@ -160,13 +160,24 @@ class IpCacheTests(unittest.TestCase):
         with (
             patch("routes.system.get_public_ip", return_value="1.2.3.4") as ip_mock,
             patch("routes.system.get_ip_location", return_value={}),
-            patch("routes.system._monotonic_now") as time_mock,
+            patch("routes.system._cache_clock") as clock_mock,
         ):
-            time_mock.return_value = 1000.0
+            clock_mock.return_value = (1000.0, "boottime")
             system_routes._get_ip_and_location()
-            time_mock.return_value = 1010.0
+            clock_mock.return_value = (1010.0, "boottime")
             system_routes._get_ip_and_location()
             self.assertEqual(ip_mock.call_count, 1)
-            time_mock.return_value = 1016.0
+            clock_mock.return_value = (1016.0, "boottime")
+            system_routes._get_ip_and_location()
+            self.assertEqual(ip_mock.call_count, 2)
+
+    def test_clock_source_change_invalidates_cache(self):
+        with (
+            patch("routes.system.get_public_ip", return_value="1.2.3.4") as ip_mock,
+            patch("routes.system.get_ip_location", return_value={}),
+            patch("routes.system._cache_clock") as clock_mock,
+        ):
+            clock_mock.side_effect = [(1000.0, "boottime"), (500.0, "monotonic")]
+            system_routes._get_ip_and_location()
             system_routes._get_ip_and_location()
             self.assertEqual(ip_mock.call_count, 2)
