@@ -33,7 +33,7 @@ _ip_cache: tuple[str | None, Dict[str, Any], float] | None = None
 def _get_ip_and_location():
     """Blocking external lookups; always call via asyncio.to_thread."""
     global _ip_cache
-    now = time.time()
+    now = time.monotonic()
     with _ip_cache_lock:
         if _ip_cache is not None and now - _ip_cache[2] < _IP_CACHE_TTL:
             return _ip_cache[0], _ip_cache[1]
