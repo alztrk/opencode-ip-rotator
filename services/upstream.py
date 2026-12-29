@@ -1433,12 +1433,17 @@ async def forward_upstream_request(
             eof = False
             try:
                 for _ in range(4):
-                    line = next(line_iter, None)
-                    if line is None:
-                        eof = True
+                    line = None
+                    while True:
+                        line = next(line_iter, None)
+                        if line is None:
+                            eof = True
+                            break
+                        if not peeked and not line.strip():
+                            continue
                         break
-                    if not peeked and not line.strip():
-                        continue
+                    if eof:
+                        break
                     peeked.append(line)
                     if not line.strip():
                         break

@@ -544,6 +544,22 @@ class StreamFirstFrameErrorTests(unittest.TestCase):
         result = self._forward([b"", b""])
         self.assertEqual(result.status_code, 502)
 
+    def test_four_leading_blanks_then_eof_returns_502(self):
+        result = self._forward([b"", b"", b"", b""])
+        self.assertEqual(result.status_code, 502)
+
+    def test_four_leading_blanks_then_error_frame_returns_429(self):
+        result = self._forward(
+            [
+                b"",
+                b"",
+                b"",
+                b"",
+                sse({"error": {"type": "FreeUsageLimitError", "message": "quota"}}),
+            ]
+        )
+        self.assertEqual(result.status_code, 429)
+
     def test_in_flight_lease_renewal_finishes_before_release(self):
         import asyncio
         import threading
