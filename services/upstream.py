@@ -577,6 +577,34 @@ def error_to_exception(
     )
 
 
+_FIRST_FRAME_ERROR_TYPES = {
+    "FreeTierError",
+    "FreeUsageLimitError",
+    "RateLimitError",
+    "GoUsageLimitError",
+    "BlackUsageLimitError",
+    "BudgetLimitError",
+}
+
+
+def _first_frame_error(
+    payload: Any, retry_after: Optional[int] = None
+) -> Optional[UpstreamAPIError]:
+    """Classify only real error envelopes in the opening SSE frame.
+
+    Healthy chunks may quote error names or the free-tier message inside
+    their content; those must stream through instead of becoming HTTP errors.
+    """
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("type") in _FIRST_FRAME_ERROR_TYPES:
+        return error_to_exception(payload, retry_after)
+    error = payload.get("error")
+    if isinstance(error, dict) and error.get("type") in _FIRST_FRAME_ERROR_TYPES:
+        return error_to_exception(error, retry_after)
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Rate Limits & Response Body Reading
 # ---------------------------------------------------------------------------
@@ -1448,7 +1476,7 @@ async def forward_upstream_request(
                     if not line.strip():
                         break
                     payload = parse_sse_line(line)
-                    if payload and error_to_exception(payload, _retry_after(response)):
+                    if payload and _first_frame_error(payload, _retry_after(response)):
                         break
                 return peeked, eof
             except Exception as e:
@@ -1477,7 +1505,7 @@ async def forward_upstream_request(
         for line in peeked_lines:
             payload = parse_sse_line(line) if line else None
             if isinstance(payload, dict):
-                err_exc = error_to_exception(payload, _retry_after(response))
+                err_exc = _first_frame_error(payload, _retry_after(response))
                 if err_exc:
                     break
         if err_exc:

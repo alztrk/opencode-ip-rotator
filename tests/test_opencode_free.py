@@ -560,6 +560,31 @@ class StreamFirstFrameErrorTests(unittest.TestCase):
         )
         self.assertEqual(result.status_code, 429)
 
+    def test_healthy_content_mentioning_usage_limit_name_streams(self):
+        result, body = self._forward(
+            [sse({"choices": [{"delta": {"content": "FreeUsageLimitError"}}]})],
+            consume=True,
+        )
+        self.assertIsInstance(result, free_tier.StreamingResponse)
+        self.assertEqual(result.status_code, 200)
+        self.assertIn(b"FreeUsageLimitError", body)
+
+    def test_healthy_content_quoting_free_tier_message_streams(self):
+        text = "OpenCode's free tier can only be used from within OpenCode"
+        result, body = self._forward(
+            [sse({"choices": [{"delta": {"content": text}}]})],
+            consume=True,
+        )
+        self.assertIsInstance(result, free_tier.StreamingResponse)
+        self.assertEqual(result.status_code, 200)
+        self.assertIn(text.encode("utf-8"), body)
+
+    def test_top_level_free_tier_error_envelope_returns_403(self):
+        result = self._forward(
+            [sse({"type": "FreeTierError", "message": "not from OpenCode"})]
+        )
+        self.assertEqual(result.status_code, 403)
+
     def test_in_flight_lease_renewal_finishes_before_release(self):
         import asyncio
         import threading
