@@ -544,6 +544,78 @@ class StreamFirstFrameErrorTests(unittest.TestCase):
         result = self._forward([b"", b""])
         self.assertEqual(result.status_code, 502)
 
+    def test_in_flight_lease_renewal_finishes_before_release(self):
+        import asyncio
+        import threading
+        from unittest.mock import patch
+
+        resp = self._Resp([sse({"choices": [{"delta": {"content": f"c{i}"}}]}) for i in range(5)])
+
+        class _AdvancingTime:
+            value = 0.0
+
+            def time(self):
+                self.value += 100.0
+                return self.value
+
+        started = threading.Event()
+        resume = threading.Event()
+        events = []
+        acquire_calls = []
+
+        def fake_acquire(lease_id, ttl):
+            acquire_calls.append(lease_id)
+            if len(acquire_calls) == 1:
+                return True
+            started.set()
+            resume.wait(5)
+            events.append("acquire_done")
+            return True
+
+        def fake_release(lease_id):
+            events.append("release")
+
+        async def run():
+            with (
+                patch.object(free_tier, "get_discovered_models", return_value=[]),
+                patch.object(free_tier, "get_default_model", return_value="m"),
+                patch.object(free_tier, "get_next_outbound_proxy", return_value=None),
+                patch.object(free_tier, "create_upstream_session", return_value=self._Session(resp)),
+                patch.object(free_tier, "acquire_flow_lease", side_effect=fake_acquire),
+                patch.object(free_tier, "release_flow_lease", side_effect=fake_release),
+                patch.object(free_tier, "trigger_ip_rotation", return_value=False),
+                patch.object(free_tier, "time", _AdvancingTime()),
+            ):
+                result = await free_tier.forward_upstream_request(
+                    "chat",
+                    "https://example.invalid/chat",
+                    {"model": "m", "stream": True},
+                    self._Request(),
+                    client_wants_stream=True,
+                )
+
+                async def consume():
+                    async for _ in result.body_iterator:
+                        pass
+
+                task = asyncio.create_task(consume())
+                for _ in range(500):
+                    if started.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertTrue(started.is_set())
+                self.assertEqual(events, [])
+
+                task.cancel()
+                await asyncio.sleep(0.05)
+                self.assertEqual(events, [])
+                resume.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertEqual(events, ["acquire_done", "release"])
+
+        asyncio.run(run())
+
 
 class AnthropicHeadersTests(unittest.TestCase):
     class Request:

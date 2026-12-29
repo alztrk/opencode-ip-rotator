@@ -1483,6 +1483,7 @@ async def forward_upstream_request(
         async def stream_with_first():
             prom_active_flows.inc()
             last_lease_renewal = time.time()
+            renewal_task = None
             try:
                 framer = _SseFramer()
                 for line in peeked_lines:
@@ -1496,9 +1497,15 @@ async def forward_upstream_request(
                     if line is None:
                         break
                     # Renew the lease so slow/backpressured streams are not
-                    # rotated mid-flight once the initial TTL expires.
+                    # rotated mid-flight once the initial TTL expires. Shield
+                    # the renewal so a cancelled consumer cannot release the
+                    # lease before the acquire has finished.
                     if time.time() - last_lease_renewal > 30:
-                        await asyncio.to_thread(acquire_flow_lease, lease_id, STREAM_TIMEOUT + 60)
+                        renewal_task = asyncio.create_task(
+                            asyncio.to_thread(acquire_flow_lease, lease_id, STREAM_TIMEOUT + 60)
+                        )
+                        await asyncio.shield(renewal_task)
+                        renewal_task = None
                         last_lease_renewal = time.time()
                     frame = framer.feed(line)
                     if frame:
@@ -1508,6 +1515,15 @@ async def forward_upstream_request(
                     yield trailing
             finally:
                 prom_active_flows.dec()
+                if renewal_task is not None:
+                    try:
+                        await asyncio.shield(renewal_task)
+                    except asyncio.CancelledError:
+                        log.warning(
+                            "Lease renewal for %s was cancelled during stream cleanup", lease_id
+                        )
+                    except Exception as exc:
+                        log.error("Lease renewal failed during cleanup: %s", exc)
                 release_flow_lease(lease_id)
                 _close_upstream(response, session)
                 prom_request_duration.labels(
