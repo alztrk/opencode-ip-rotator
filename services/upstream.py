@@ -1430,10 +1430,12 @@ async def forward_upstream_request(
             """Collect the opening SSE lines so an error frame can be returned
             as a real HTTP error instead of a 200 stream."""
             peeked = []
+            eof = False
             try:
                 for _ in range(4):
                     line = next(line_iter, None)
                     if line is None:
+                        eof = True
                         break
                     if not peeked and not line.strip():
                         continue
@@ -1443,21 +1445,22 @@ async def forward_upstream_request(
                     payload = parse_sse_line(line)
                     if payload and error_to_exception(payload, _retry_after(response)):
                         break
-                return peeked
+                return peeked, eof
             except Exception as e:
                 return e
 
-        peeked_lines = await loop.run_in_executor(_get_stream_executor(), peek_lines)
-        if isinstance(peeked_lines, Exception):
+        peeked_result = await loop.run_in_executor(_get_stream_executor(), peek_lines)
+        if isinstance(peeked_result, Exception):
             release_flow_lease(lease_id)
             _close_upstream(response, session)
-            log.error("Upstream stream error: %s", peeked_lines)
+            log.error("Upstream stream error: %s", peeked_result)
             return JSONResponse(
                 status_code=502,
                 content={"error": {"message": "Stream error from upstream.", "code": 502}},
             )
 
-        if not peeked_lines:
+        peeked_lines, eof = peeked_result
+        if not peeked_lines and eof:
             release_flow_lease(lease_id)
             _close_upstream(response, session)
             return JSONResponse(

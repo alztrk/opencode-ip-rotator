@@ -531,6 +531,19 @@ class StreamFirstFrameErrorTests(unittest.TestCase):
         )
         self.assertEqual(result.status_code, 429)
 
+    def test_leading_blank_lines_then_healthy_data_streams(self):
+        result, body = self._forward(
+            [b"", b"", b"", b"", sse({"choices": [{"delta": {"content": "Hi"}}]})],
+            consume=True,
+        )
+        self.assertIsInstance(result, free_tier.StreamingResponse)
+        self.assertEqual(result.status_code, 200)
+        self.assertIn(b"Hi", body)
+
+    def test_all_blank_eof_stream_returns_502(self):
+        result = self._forward([b"", b""])
+        self.assertEqual(result.status_code, 502)
+
 
 class AnthropicHeadersTests(unittest.TestCase):
     class Request:
