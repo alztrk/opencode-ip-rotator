@@ -600,8 +600,14 @@ def _first_frame_error(
     if payload.get("type") in _FIRST_FRAME_ERROR_TYPES:
         return error_to_exception(payload, retry_after)
     error = payload.get("error")
-    if isinstance(error, dict) and error.get("type") in _FIRST_FRAME_ERROR_TYPES:
-        return error_to_exception(error, retry_after)
+    if isinstance(error, (dict, str)):
+        exc = error_to_exception(payload, retry_after)
+        if exc:
+            return exc
+    if payload.get("type") == "error":
+        exc = error_to_exception(payload, retry_after)
+        if exc:
+            return exc
     return None
 
 

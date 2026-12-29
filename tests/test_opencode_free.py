@@ -585,6 +585,18 @@ class StreamFirstFrameErrorTests(unittest.TestCase):
         )
         self.assertEqual(result.status_code, 403)
 
+    def test_string_error_with_free_tier_message_returns_403(self):
+        result = self._forward(
+            [sse({"error": free_tier.FREE_TIER_MESSAGE})]
+        )
+        self.assertEqual(result.status_code, 403)
+
+    def test_unknown_error_envelope_returns_502(self):
+        result = self._forward(
+            [sse({"error": {"type": "invalid_request_error", "message": "bad"}})]
+        )
+        self.assertEqual(result.status_code, 502)
+
     def test_in_flight_lease_renewal_finishes_before_release(self):
         import asyncio
         import threading
