@@ -34,6 +34,7 @@ limit — effectively resetting your OpenCode limit automatically.
 import logging
 import os
 import signal
+import sys
 import threading
 
 import uvicorn
@@ -117,11 +118,15 @@ def run_proxy_server() -> None:
     uvicorn.run(app, host=HOST, port=PORT, log_level="warning")
 
 
-def run_proxy_server_thread(stop_event: threading.Event) -> None:
+def run_proxy_server_thread(
+    stop_event: threading.Event, failure_event: threading.Event | None = None
+) -> None:
     try:
         run_proxy_server()
     except (Exception, SystemExit) as exc:
         log.error("FastAPI proxy server failed: %s", exc)
+        if failure_event is not None:
+            failure_event.set()
         stop_event.set()
 
 
@@ -134,6 +139,7 @@ def main() -> None:
     )
 
     stop_event = threading.Event()
+    proxy_failure = threading.Event()
 
     def _handle_signal(signum, frame):
         log.warning("Received signal %s, shutting down...", signum)
@@ -168,7 +174,7 @@ def main() -> None:
         ),
         threading.Thread(
             target=run_proxy_server_thread,
-            args=(stop_event,),
+            args=(stop_event, proxy_failure),
             daemon=True,
             name="fastapi-proxy",
         ),
@@ -185,6 +191,8 @@ def main() -> None:
     finally:
         stop_event.set()
         _cleanup_warp()
+    if proxy_failure.is_set():
+        sys.exit(1)
 
 
 if __name__ == "__main__":
