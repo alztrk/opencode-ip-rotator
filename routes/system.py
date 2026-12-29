@@ -30,10 +30,20 @@ _ip_cache_lock = threading.Lock()
 _ip_cache: tuple[str | None, Dict[str, Any], float] | None = None
 
 
+def _monotonic_now() -> float:
+    """Cache clock that includes suspend time where supported (Linux BOOTTIME)."""
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        try:
+            return time.clock_gettime(time.CLOCK_BOOTTIME)
+        except OSError as exc:
+            log.warning("CLOCK_BOOTTIME unavailable; falling back to monotonic: %s", exc)
+    return time.monotonic()
+
+
 def _get_ip_and_location():
     """Blocking external lookups; always call via asyncio.to_thread."""
     global _ip_cache
-    now = time.monotonic()
+    now = _monotonic_now()
     with _ip_cache_lock:
         if _ip_cache is not None and now - _ip_cache[2] < _IP_CACHE_TTL:
             return _ip_cache[0], _ip_cache[1]

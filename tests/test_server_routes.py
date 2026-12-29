@@ -147,7 +147,7 @@ class IpCacheTests(unittest.TestCase):
         with (
             patch("routes.system.get_public_ip", return_value="1.2.3.4") as ip_mock,
             patch("routes.system.get_ip_location", return_value=loc) as loc_mock,
-            patch("routes.system.time.monotonic", return_value=1000.0),
+            patch("routes.system._monotonic_now", return_value=1000.0),
         ):
             first = system_routes._get_ip_and_location()
             system_routes._get_ip_and_location()
@@ -160,7 +160,7 @@ class IpCacheTests(unittest.TestCase):
         with (
             patch("routes.system.get_public_ip", return_value="1.2.3.4") as ip_mock,
             patch("routes.system.get_ip_location", return_value={}),
-            patch("routes.system.time.monotonic") as time_mock,
+            patch("routes.system._monotonic_now") as time_mock,
         ):
             time_mock.return_value = 1000.0
             system_routes._get_ip_and_location()
