@@ -34,7 +34,6 @@ limit — effectively resetting your OpenCode limit automatically.
 import logging
 import os
 import signal
-import sys
 import threading
 
 import uvicorn
@@ -139,8 +138,6 @@ def main() -> None:
     def _handle_signal(signum, frame):
         log.warning("Received signal %s, shutting down...", signum)
         stop_event.set()
-        _cleanup_warp()
-        sys.exit(0)
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
