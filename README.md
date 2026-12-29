@@ -242,11 +242,13 @@ Requests rotate across the pool in round-robin order.
 | `WARP_ROTATION_INTERVAL` | `300` | Seconds between periodic WARP rotations |
 | `WARP_RETRY_DELAY` | `3` | Base retry delay in seconds for WARP operations |
 | `WARP_MAX_RETRIES` | `5` | Maximum retries for WARP operations |
-| `AUTO_RECYCLE_THRESHOLD` | `50` | Failed health checks before recycling WARP |
+| `AUTO_RECYCLE_THRESHOLD` | `50` | Successful rotations before the rotator resets its counter and logs a warning (no automatic container recycle) |
 | `LOG_FORMAT` | `text` | Rotator log format (`text` or `json`) |
 | `ROTATOR_TOKEN` | `""` | Shared secret for the rotator HTTP control endpoint; empty = open access |
 | `LIMIT_WATCHDOG_INTERVAL` | `3` | Seconds between rate-limit counter polls in `main.py` |
 | `PROXY_URL` | `http://127.0.0.1:8000` | Target URL for the `test.py` smoke test |
+
+Native runs bind `127.0.0.1` by default; set `HOST=0.0.0.0` for LAN access.
 
 ---
 
