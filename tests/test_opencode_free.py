@@ -436,10 +436,10 @@ class StreamFirstFrameErrorTests(unittest.TestCase):
 
     class _Resp:
         status_code = 200
-        headers = {}
 
-        def __init__(self, lines):
+        def __init__(self, lines, headers=None):
             self._lines = [line.encode("utf-8") if isinstance(line, str) else line for line in lines]
+            self.headers = headers or {}
             self.closed = False
 
         def iter_lines(self):
@@ -458,12 +458,12 @@ class StreamFirstFrameErrorTests(unittest.TestCase):
         def close(self):
             pass
 
-    def _forward(self, lines, consume=False):
+    def _forward(self, lines, consume=False, headers=None):
         import asyncio
 
         from unittest.mock import patch
 
-        resp = self._Resp(lines)
+        resp = self._Resp(lines, headers=headers)
 
         async def run():
             result = await free_tier.forward_upstream_request(
@@ -494,6 +494,14 @@ class StreamFirstFrameErrorTests(unittest.TestCase):
             [sse({"error": {"type": "FreeUsageLimitError", "message": "quota"}})]
         )
         self.assertEqual(result.status_code, 429)
+
+    def test_first_line_error_keeps_retry_after_header(self):
+        result = self._forward(
+            [sse({"error": {"type": "RateLimitError", "message": "slow down"}})],
+            headers={"retry-after": "60"},
+        )
+        self.assertEqual(result.status_code, 429)
+        self.assertEqual(result.headers["retry-after"], "60")
 
     def test_event_error_then_data_returns_429(self):
         result = self._forward(

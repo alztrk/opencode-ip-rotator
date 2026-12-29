@@ -1435,11 +1435,13 @@ async def forward_upstream_request(
                     line = next(line_iter, None)
                     if line is None:
                         break
+                    if not peeked and not line.strip():
+                        continue
                     peeked.append(line)
                     if not line.strip():
                         break
                     payload = parse_sse_line(line)
-                    if payload and error_to_exception(payload):
+                    if payload and error_to_exception(payload, _retry_after(response)):
                         break
                 return peeked
             except Exception as e:
@@ -1463,12 +1465,11 @@ async def forward_upstream_request(
                 content={"error": {"message": "Empty response from upstream.", "code": 502}},
             )
 
-        first_line = peeked_lines[0]
         err_exc = None
         for line in peeked_lines:
             payload = parse_sse_line(line) if line else None
             if isinstance(payload, dict):
-                err_exc = error_to_exception(payload)
+                err_exc = error_to_exception(payload, _retry_after(response))
                 if err_exc:
                     break
         if err_exc:
