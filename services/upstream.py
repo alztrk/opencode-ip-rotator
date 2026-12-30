@@ -17,9 +17,11 @@ import sys
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from curl_cffi import CurlHttpVersion
 from curl_cffi.curl import CurlOpt
@@ -33,7 +35,6 @@ from core.config import (
     RESPONSES_URL,
     SAFE_UPSTREAM_HEADERS,
     STREAM_TIMEOUT,
-    TLS12_CIPHERS,
     WARP_ROTATOR_URL,
 )
 from core.db import acquire_flow_lease, record_usage, release_flow_lease
@@ -55,9 +56,213 @@ log = logging.getLogger("services.upstream")
 # OpenCode Protocol Constants
 # ---------------------------------------------------------------------------
 OPENCODE_CHANNEL = os.environ.get("OPENCODE_CLIENT_CHANNEL", "latest")
-OPENCODE_VERSION = os.environ.get("OPENCODE_CLIENT_VERSION", "2.5.1")
+_OPENCODE_VERSION_OVERRIDE = os.environ.get("OPENCODE_CLIENT_VERSION", "").strip()
+OPENCODE_VERSION = _OPENCODE_VERSION_OVERRIDE or "2.6.7"
 OPENCODE_CLIENT_NAME = os.environ.get("OPENCODE_CLIENT_NAME", "cli")
 OPENCODE_WORKSPACE = os.environ.get("OPENCODE_FREE_WORKSPACE", "/workspace")
+
+# Bun 1.4.4's ClientHello, measured from OpenCode 2.6.7. curl_cffi's built-in
+# JA3 covers the cipher/extensions/groups; the extra signature algorithm order
+# is needed to match Bun's JA4 as well.
+BUN_1_4_4_JA3 = (
+    "771,"
+    "4865-4866-4867-49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-156-157-47-53,"
+    "0-23-65281-10-11-35-16-5-13-18-51-45-43,"
+    "4588-29-23-24,0"
+)
+BUN_1_4_4_SIGNATURE_ALGORITHMS = (
+    "ecdsa_secp256r1_sha256",
+    "rsa_pss_rsae_sha256",
+    "rsa_pkcs1_sha256",
+    "ecdsa_secp384r1_sha384",
+    "rsa_pss_rsae_sha384",
+    "rsa_pkcs1_sha384",
+    "rsa_pss_rsae_sha512",
+    "rsa_pkcs1_sha512",
+    "ed25519",
+    "ecdsa_secp521r1_sha512",
+    "rsa_pkcs1_sha1",
+)
+
+# Probes found two early Bun ClientHellos: Bun 1.2.x uses JA3
+# 50027c67d7d68e24c00d233bca146d88 (ECH + padding), while Bun 1.3.0–1.3.13
+# uses 44f88fca027f27bab4bb08d4af15f23e (ECH without padding). curl_cffi's
+# custom-JA3 path drops ECH (65037); BoringSSL currently auto-pads the shorter
+# no-ECH hello, so these are distinct requested profiles but may converge on
+# the wire. Bun 1.3.14 independently uses the padded no-ECH profile below.
+BUN_CLASSIC_PADDED_JA3 = (
+    "771,"
+    "4865-4866-4867-49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-156-157-47-53,"
+    "0-23-65281-10-11-35-16-5-13-18-51-45-43-21,"
+    "29-23-24,0"
+)
+BUN_CLASSIC_UNPADDED_JA3 = (
+    "771,"
+    "4865-4866-4867-49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-156-157-47-53,"
+    "0-23-65281-10-11-35-16-5-13-18-51-45-43,"
+    "29-23-24,0"
+)
+BUN_CLASSIC_SIGNATURE_ALGORITHMS = (
+    "ecdsa_secp256r1_sha256",
+    "rsa_pss_rsae_sha256",
+    "rsa_pkcs1_sha256",
+    "ecdsa_secp384r1_sha384",
+    "rsa_pss_rsae_sha384",
+    "rsa_pkcs1_sha384",
+    "rsa_pss_rsae_sha512",
+    "rsa_pkcs1_sha512",
+    "rsa_pkcs1_sha1",
+)
+
+# Go 1.24 advertises h2 and HTTP/1.1 and shares X25519MLKEM768. BoringSSL
+# emits TLS 1.3 cipher suites first even when the Go order is requested, so
+# this is the JA3 order curl_cffi can actually produce for the Go-era releases.
+GO_1_24_CURL_JA3 = (
+    "771,"
+    "4865-4866-4867-49195-49199-49196-49200-52393-52392-49161-49171-49162-49172,"
+    "0-11-65281-23-18-5-10-13-16-43-51,"
+    "4588-29-23-24-25,0"
+)
+GO_1_24_SIGNATURE_ALGORITHMS = (
+    "rsa_pss_rsae_sha256",
+    "ecdsa_secp256r1_sha256",
+    "ed25519",
+    "rsa_pss_rsae_sha384",
+    "rsa_pss_rsae_sha512",
+    "rsa_pkcs1_sha256",
+    "rsa_pkcs1_sha384",
+    "rsa_pkcs1_sha512",
+    "ecdsa_secp384r1_sha384",
+    "ecdsa_secp521r1_sha512",
+    "rsa_pkcs1_sha1",
+    "ecdsa_sha1",
+)
+
+
+@dataclass(frozen=True)
+class TLSClientProfile:
+    name: str
+    ja3: str
+    signature_algorithms: Tuple[str, ...]
+    http_version: CurlHttpVersion
+
+
+GO_1_24_TLS_PROFILE = TLSClientProfile(
+    name="go-1.24",
+    ja3=GO_1_24_CURL_JA3,
+    signature_algorithms=GO_1_24_SIGNATURE_ALGORITHMS,
+    http_version=CurlHttpVersion.V2TLS,
+)
+BUN_1_2_TLS_PROFILE = TLSClientProfile(
+    name="bun-1.2.x",
+    ja3=BUN_CLASSIC_PADDED_JA3,
+    signature_algorithms=BUN_CLASSIC_SIGNATURE_ALGORITHMS,
+    http_version=CurlHttpVersion.V1_1,
+)
+BUN_1_3_EARLY_TLS_PROFILE = TLSClientProfile(
+    name="bun-1.3.0-to-1.3.13",
+    ja3=BUN_CLASSIC_UNPADDED_JA3,
+    signature_algorithms=BUN_CLASSIC_SIGNATURE_ALGORITHMS,
+    http_version=CurlHttpVersion.V1_1,
+)
+BUN_1_3_14_TLS_PROFILE = TLSClientProfile(
+    name="bun-1.3.14",
+    ja3=BUN_CLASSIC_PADDED_JA3,
+    signature_algorithms=BUN_CLASSIC_SIGNATURE_ALGORITHMS,
+    http_version=CurlHttpVersion.V1_1,
+)
+BUN_1_4_2_TLS_PROFILE = TLSClientProfile(
+    name="bun-1.4.2",
+    ja3=BUN_1_4_4_JA3,
+    signature_algorithms=BUN_CLASSIC_SIGNATURE_ALGORITHMS,
+    http_version=CurlHttpVersion.V1_1,
+)
+BUN_1_4_4_TLS_PROFILE = TLSClientProfile(
+    name="bun-1.4.4",
+    ja3=BUN_1_4_4_JA3,
+    signature_algorithms=BUN_1_4_4_SIGNATURE_ALGORITHMS,
+    http_version=CurlHttpVersion.V1_1,
+)
+
+_SEMVER_RE = re.compile(
+    r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)"
+    r"(?P<suffix>[-+][0-9A-Za-z.-]+)?$"
+)
+
+
+def _normalise_version(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    match = _SEMVER_RE.fullmatch(value.strip())
+    if not match:
+        return None
+    return (
+        f"{match.group('major')}.{match.group('minor')}.{match.group('patch')}"
+        f"{match.group('suffix') or ''}"
+    )
+
+
+def _version_key(value: Optional[str]) -> Optional[Tuple[int, int, int]]:
+    if not value:
+        return None
+    match = _SEMVER_RE.fullmatch(value.strip())
+    if not match:
+        return None
+    return (
+        int(match.group("major")),
+        int(match.group("minor")),
+        int(match.group("patch")),
+    )
+
+
+def _version_from_user_agent(user_agent: Optional[str]) -> Optional[str]:
+    if not isinstance(user_agent, str):
+        return None
+    parts = user_agent.strip().split("/")
+    if not parts or parts[0].lower() != "opencode":
+        return None
+    for part in parts[1:]:
+        version = _normalise_version(part)
+        if version:
+            return version
+    return None
+
+
+def opencode_version_for_request(raw_request: Request) -> str:
+    """Use an explicit override, then client version headers/UA, then fallback."""
+    if _OPENCODE_VERSION_OVERRIDE:
+        return _normalise_version(_OPENCODE_VERSION_OVERRIDE) or OPENCODE_VERSION
+
+    explicit = _normalise_version(raw_request.headers.get("x-opencode-version"))
+    if explicit:
+        return explicit
+    return (
+        _version_from_user_agent(raw_request.headers.get("user-agent"))
+        or OPENCODE_VERSION
+    )
+
+
+def tls_profile_for_opencode_version(
+    version: Optional[str],
+) -> TLSClientProfile:
+    """Select the closest measured transport profile for a released version."""
+    key = _version_key(version) or _version_key(OPENCODE_VERSION)
+    if key is None:
+        # Unknown/future clients use the newest profile measured in the matrix.
+        return BUN_1_4_4_TLS_PROFILE
+    if key < (0, 0, 53):
+        return GO_1_24_TLS_PROFILE
+    if key < (0, 15, 0):
+        return BUN_1_2_TLS_PROFILE
+    if key < (1, 15, 5):
+        return BUN_1_3_EARLY_TLS_PROFILE
+    if key < (1, 19, 4):
+        return BUN_1_3_14_TLS_PROFILE
+    if key < (2, 0, 0):
+        return BUN_1_4_4_TLS_PROFILE
+    if key < (2, 1, 3):
+        return BUN_1_4_2_TLS_PROFILE
+    return BUN_1_4_4_TLS_PROFILE
 
 ENV_PREFIX = "<env>\n  Working directory: "
 ENV_SUFFIX = "\n</env>"
@@ -67,6 +272,11 @@ ENV_NOTE = (
 )
 
 SESSION_ID_RE = re.compile(r"^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$")
+TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$", re.IGNORECASE)
+B3_RE = re.compile(
+    r"^([0-9a-f]{16}|[0-9a-f]{32})-([0-9a-f]{16})(?:-([01d])(?:-([0-9a-f]{16}))?)?$",
+    re.IGNORECASE,
+)
 FREE_TIER_MESSAGE = "OpenCode's free tier can only be used from within OpenCode"
 FREE_USAGE_MESSAGE = "FreeUsageLimitError"
 
@@ -96,12 +306,40 @@ class UpstreamAPIError(Exception):
 # ---------------------------------------------------------------------------
 # Session & Header Helpers
 # ---------------------------------------------------------------------------
-def opencode_user_agent() -> str:
-    return f"opencode/{OPENCODE_CHANNEL}/{OPENCODE_VERSION}/{OPENCODE_CLIENT_NAME}"
+def opencode_user_agent(version: Optional[str] = None) -> str:
+    return (
+        f"opencode/{OPENCODE_CHANNEL}/{version or OPENCODE_VERSION}/"
+        f"{OPENCODE_CLIENT_NAME}"
+    )
 
 
 def is_valid_session_id(value: Any) -> bool:
     return isinstance(value, str) and bool(SESSION_ID_RE.fullmatch(value))
+
+
+def _trace_headers(
+    session_id: str,
+    b3: Optional[str] = None,
+    traceparent: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Keep a valid incoming OpenCode trace pair, or mint a matching pair."""
+    b3_match = B3_RE.fullmatch(b3 or "")
+    trace_match = TRACEPARENT_RE.fullmatch(traceparent or "")
+    if (
+        b3_match
+        and trace_match
+        and b3_match.group(1).lower() == trace_match.group(1).lower()
+        and b3_match.group(2).lower() == trace_match.group(2).lower()
+    ):
+        return b3, traceparent
+
+    trace_id = hashlib.sha256(f"opencode-trace:{session_id}".encode()).hexdigest()[:32]
+    span_id = uuid.uuid4().hex[:16]
+    parent_span_id = uuid.uuid4().hex[:16]
+    return (
+        f"{trace_id}-{span_id}-1-{parent_span_id}",
+        f"00-{trace_id}-{span_id}-01",
+    )
 
 
 def generate_session_id(seed: str = "", timestamp_ms: Optional[int] = None) -> str:
@@ -124,8 +362,11 @@ def opencode_free_headers(
     project_id: Optional[str] = None,
     affinity_id: Optional[str] = None,
     parent_id: Optional[str] = None,
+    b3: Optional[str] = None,
+    traceparent: Optional[str] = None,
+    client_version: Optional[str] = None,
 ) -> Dict[str, str]:
-    """Headers matching upstream v2 (model-request.ts:501-511).
+    """Build the OpenCode v2 identity, tracing, and streaming headers.
 
     session_id is this request's own session; affinity_id is the root
     session shared by child/forked sessions (defaults to session_id);
@@ -133,23 +374,24 @@ def opencode_free_headers(
     """
     session_id = session_id if is_valid_session_id(session_id) else generate_session_id()
     affinity_id = affinity_id if is_valid_session_id(affinity_id) else session_id
+    b3, traceparent = _trace_headers(session_id, b3, traceparent)
     headers = {
-        "Content-Type": "application/json",
-        "Accept": "text/event-stream",
         "Authorization": "Bearer public",
-        "User-Agent": opencode_user_agent(),
+        "Content-Type": "application/json",
+        "User-Agent": opencode_user_agent(client_version),
+        "b3": b3,
+        "traceparent": traceparent,
         "x-opencode-client": OPENCODE_CLIENT_NAME,
+        "x-opencode-project": project_id or "global",
         "x-opencode-session": affinity_id,
         "x-opencode-session-id": session_id,
         "x-session-affinity": affinity_id,
         "x-session-id": affinity_id,
+        "Accept": "*/*",
     }
     if is_valid_session_id(parent_id):
         headers["x-opencode-parent-session-id"] = parent_id
         headers["x-parent-session-id"] = parent_id
-    # Upstream v2 sends x-opencode-project on every request; default to
-    # "global" (the value real clients use outside a project) when absent.
-    headers["x-opencode-project"] = project_id or "global"
     return headers
 
 
@@ -174,7 +416,11 @@ def session_id_from_headers(headers: Any) -> Optional[str]:
     return None
 
 
-def build_upstream_headers(raw_request: Request, endpoint: str) -> Dict[str, str]:
+def build_upstream_headers(
+    raw_request: Request,
+    endpoint: str,
+    client_version: Optional[str] = None,
+) -> Dict[str, str]:
     # v2 semantics: session-id = own session, session/affinity = root
     # session shared by children, parent-session-id = parent session.
     own_session = _valid_header_id(raw_request.headers, ("x-opencode-session-id",))
@@ -184,17 +430,29 @@ def build_upstream_headers(raw_request: Request, endpoint: str) -> Dict[str, str
     parent = _valid_header_id(
         raw_request.headers, ("x-opencode-parent-session-id", "x-parent-session-id")
     )
+    client_project = raw_request.headers.get("x-opencode-project")
+    if (
+        not client_project
+        or client_project != client_project.strip()
+        or any(character in client_project for character in "\r\n\x00")
+    ):
+        client_project = None
     if own_session is None:
         own_session = affinity or session_id_from_headers(raw_request.headers)
-    headers = opencode_free_headers(own_session, None, affinity_id=affinity, parent_id=parent)
+    headers = opencode_free_headers(
+        own_session,
+        client_project,
+        affinity_id=affinity,
+        parent_id=parent,
+        b3=raw_request.headers.get("b3"),
+        traceparent=raw_request.headers.get("traceparent"),
+        client_version=client_version or opencode_version_for_request(raw_request),
+    )
 
     # Do NOT blanket-copy client x-opencode-*/x-session-* headers: that let
     # arbitrary/invalid session ids and auth-like headers reach upstream.
-    # Only validated session/affinity/parent ids and the project id are
-    # honored from the client (see above).
-    client_project = raw_request.headers.get("x-opencode-project")
-    if client_project and "\n" not in client_project and "\r" not in client_project:
-        headers["x-opencode-project"] = client_project
+    # Only validated session/affinity/parent ids, project, and trace context
+    # are honored from the client.
 
     if endpoint == "messages":
         # Never forward the client's own API key/token to the free-tier
@@ -293,11 +551,10 @@ def _prefix_env(content: str, workspace: Optional[str]) -> str:
     return f"{block}\n\n{ENV_NOTE}\n\n{content}"
 
 
-# Upstream free-tier gate (measured Sep-Oct 2026) requires the request's
-# tools list to contain all of bash/glob/grep/read; fewer -> 403 FreeTierError.
-# v2 clients renamed bash -> shell, so guarantee "shell" too (harmless extra
-# when the gate is the v1 set, required when it tracks the v2 name).
-REQUIRED_TOOL_NAMES = ("bash", "shell", "glob", "grep", "read")
+# Current OpenCode 2.x clients offer "shell"; older clients used "bash".
+# Keep the caller's terminal-tool name instead of adding both, and ensure the
+# remaining core tools exist for clients that don't send OpenCode's manifest.
+REQUIRED_TOOL_NAMES = ("glob", "grep", "read")
 
 _TOOL_PROPERTIES: Dict[str, Dict[str, Any]] = {
     "shell": {
@@ -385,14 +642,15 @@ def _tool_name(tool: Any) -> Optional[str]:
 
 
 def _ensure_read_tool(body: Dict[str, Any], tool_factory, none_choice: Any) -> None:
-    """Guarantee the upstream-required tool quartet (bash/glob/grep/read)."""
+    """Guarantee the core tool quartet without adding a second shell alias."""
     tools = body.get("tools")
     had_tools = isinstance(tools, list) and bool(tools)
     if not isinstance(tools, list):
         tools = []
         body["tools"] = tools
     present = {_tool_name(tool) for tool in tools}
-    for name in REQUIRED_TOOL_NAMES:
+    terminal_name = "shell" if "shell" in present else "bash" if "bash" in present else "shell"
+    for name in (*REQUIRED_TOOL_NAMES, terminal_name):
         if name not in present:
             tools.append(tool_factory(name))
     if not had_tools and body.get("tool_choice") is None:
@@ -404,7 +662,7 @@ def apply_free_request_shape(
     endpoint: str = "chat",
     workspace: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Ensure minimal compatibility markers for OpenCode without altering user tools/prompts."""
+    """Add compatibility markers while preserving full client prompts/tools."""
     if not isinstance(body, dict):
         return body
 
@@ -435,6 +693,11 @@ def apply_free_request_shape(
                     messages.insert(position, {"role": "system", "content": block})
         _ensure_read_tool(body, _make_tool_chat, "none")
         body["stream"] = True
+        stream_options = body.get("stream_options")
+        if not isinstance(stream_options, dict):
+            stream_options = {}
+            body["stream_options"] = stream_options
+        stream_options["include_usage"] = True
 
     elif endpoint == "messages":
         system = body.get("system")
@@ -1126,20 +1389,60 @@ def collect_responses_api(response, fallback_model: str) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# HTTP/1.1 Upstream Transport Execution
+# Upstream Transport Execution
 # ---------------------------------------------------------------------------
-def create_upstream_session(proxies: Optional[Dict[str, str]] = None) -> Session:
-    """Create a fresh HTTP/1.1 session configured with OpenCode-compliant TLS ciphers.
+def create_upstream_session(
+    proxies: Optional[Dict[str, str]] = None,
+    opencode_version: Optional[str] = None,
+) -> Session:
+    """Create a session using the TLS profile for the OpenCode client version.
 
     Deliberately one session per request instead of a pool: a curl_cffi
     Session wraps a single curl handle and is not safe for concurrent use,
     and egress proxy/IP changes per request make reuse counterproductive.
     The cost is one TLS handshake per request.
     """
-    session = Session(http_version=CurlHttpVersion.V1_1, proxies=proxies)
-    session.curl.setopt(CurlOpt.SSLVERSION, 6)
-    session.curl.setopt(CurlOpt.SSL_CIPHER_LIST, TLS12_CIPHERS.encode("utf-8"))
-    return session
+    profile = tls_profile_for_opencode_version(opencode_version)
+    log.debug(
+        "Using %s TLS profile for OpenCode version %s",
+        profile.name,
+        opencode_version or OPENCODE_VERSION,
+    )
+    return Session(
+        http_version=profile.http_version,
+        proxies=proxies,
+        ja3=profile.ja3,
+        extra_fp={
+            "tls_signature_algorithms": list(profile.signature_algorithms),
+        },
+        curl_options={
+            CurlOpt.ACCEPT_ENCODING: "gzip, deflate, br, zstd",
+            CurlOpt.TLS_STATUS_REQUEST: 1,
+            CurlOpt.TLS_SIGNED_CERT_TIMESTAMPS: 1,
+        },
+    )
+
+
+def _opencode_transport_headers(
+    headers: Dict[str, str],
+    target_url: str,
+    opencode_version: Optional[str] = None,
+) -> Dict[str, str]:
+    """Apply transport headers compatible with the selected HTTP version."""
+    result = dict(headers)
+    host = urlsplit(target_url).netloc
+    if host:
+        result["Host"] = host
+    profile = tls_profile_for_opencode_version(opencode_version)
+    if profile.http_version == CurlHttpVersion.V2TLS:
+        # Go's default transport advertises HTTP/2 and only adds gzip. A
+        # Connection header is invalid on HTTP/2.
+        result["Accept-Encoding"] = "gzip"
+        result.pop("Connection", None)
+    else:
+        result["Accept-Encoding"] = "gzip, deflate, br, zstd"
+        result["Connection"] = "keep-alive"
+    return result
 
 
 def upstream_error_response(error: UpstreamAPIError) -> JSONResponse:
@@ -1173,6 +1476,16 @@ def upstream_error_response(error: UpstreamAPIError) -> JSONResponse:
     )
 
 
+def _upstream_diagnostic_headers(response) -> Dict[str, str]:
+    """Retain safe provider request/limit identifiers on proxied error replies."""
+    return {
+        name: str(value)
+        for name in SAFE_UPSTREAM_HEADERS
+        if name not in {"content-type", "retry-after"}
+        if (value := response.headers.get(name)) is not None
+    }
+
+
 def upstream_status_response(response, model_name: str) -> JSONResponse:
     payload = response_payload(
         response,
@@ -1203,10 +1516,20 @@ def upstream_status_response(response, model_name: str) -> JSONResponse:
             # must keep their real status: downstream clients classify by
             # status+body, and a synthesized 502 turns deterministic
             # rejections into retryable provider-internal errors.
-            return JSONResponse(status_code=response.status_code, content=payload)
-        return upstream_error_response(error)
+            return JSONResponse(
+                status_code=response.status_code,
+                content=payload,
+                headers=_upstream_diagnostic_headers(response),
+            )
+        result = upstream_error_response(error)
+        result.headers.update(_upstream_diagnostic_headers(response))
+        return result
 
-    return JSONResponse(status_code=response.status_code, content=payload)
+    return JSONResponse(
+        status_code=response.status_code,
+        content=payload,
+        headers=_upstream_diagnostic_headers(response),
+    )
 
 
 _stream_executor = None
@@ -1236,13 +1559,12 @@ def _get_stream_executor():
     return _stream_executor
 
 
-def _bumped_user_agent() -> str:
+def _bumped_user_agent(version: Optional[str] = None) -> str:
     """User-Agent with the minor version bumped (for one-shot 426 retries)."""
-    parts = OPENCODE_VERSION.split(".")
-    try:
-        major, minor = int(parts[0]), int(parts[1])
-    except (IndexError, ValueError):
+    parsed = _version_key(version or OPENCODE_VERSION)
+    if parsed is None:
         return opencode_user_agent()
+    major, minor, _ = parsed
     return f"opencode/{OPENCODE_CHANNEL}/{major}.{minor + 1}.0/{OPENCODE_CLIENT_NAME}"
 
 
@@ -1289,15 +1611,30 @@ async def forward_upstream_request(
 
     # Upstream free tier always requires streaming
     payload["stream"] = True
-    headers = build_upstream_headers(raw_request, endpoint)
+    client_version = opencode_version_for_request(raw_request)
+    headers = build_upstream_headers(
+        raw_request,
+        endpoint,
+        client_version=client_version,
+    )
 
     def _execute_post(proxies):
-        sess = create_upstream_session(proxies=proxies)
+        request_version = (
+            _version_from_user_agent(headers.get("User-Agent")) or client_version
+        )
+        sess = create_upstream_session(
+            proxies=proxies,
+            opencode_version=request_version,
+        )
         try:
             resp = sess.post(
                 target_url,
                 json=payload,
-                headers=headers,
+                headers=_opencode_transport_headers(
+                    headers,
+                    target_url,
+                    opencode_version=request_version,
+                ),
                 stream=True,
                 timeout=STREAM_TIMEOUT,
             )
@@ -1346,7 +1683,10 @@ async def forward_upstream_request(
             # bumped minor version instead of failing every free request.
             attempted_version_bump = True
             _close_upstream(response, session)
-            headers["User-Agent"] = _bumped_user_agent()
+            request_version = (
+                _version_from_user_agent(headers.get("User-Agent")) or client_version
+            )
+            headers["User-Agent"] = _bumped_user_agent(request_version)
             log.warning("Upstream 426 (upgrade required); retrying once with %s", headers["User-Agent"])
             continue
 
@@ -1354,6 +1694,7 @@ async def forward_upstream_request(
             break
 
         category, retry_seconds, err_payload = classify_upstream_429(response)
+        diagnostic_headers = _upstream_diagnostic_headers(response)
         if category == "rate_limit":
             # A generic throttle is not an exhausted per-IP quota. Rotating
             # the egress IP would only churn the tunnel and hammer upstream,
@@ -1361,7 +1702,8 @@ async def forward_upstream_request(
             _close_upstream(response, session)
             inc_metric("rate_limited_requests")
             prom_requests_rate_limited.labels(model=model_name).inc()
-            resp_headers = {"X-Rate-Limit-Reason": category}
+            resp_headers = dict(diagnostic_headers)
+            resp_headers["X-Rate-Limit-Reason"] = category
             if retry_seconds is not None:
                 resp_headers["Retry-After"] = str(retry_seconds)
             log.warning(
@@ -1375,7 +1717,8 @@ async def forward_upstream_request(
             _close_upstream(response, session)
             inc_metric("quota_limited_requests")
             prom_requests_rate_limited.labels(model=model_name).inc()
-            resp_headers = {"X-Rate-Limit-Reason": category}
+            resp_headers = dict(diagnostic_headers)
+            resp_headers["X-Rate-Limit-Reason"] = category
             if retry_seconds is not None:
                 resp_headers["Retry-After"] = str(retry_seconds)
             return JSONResponse(status_code=429, content=err_payload, headers=resp_headers)
@@ -1402,7 +1745,8 @@ async def forward_upstream_request(
             )
             inc_metric("quota_limited_requests")
             prom_requests_rate_limited.labels(model=model_name).inc()
-            resp_headers = {"X-Rate-Limit-Reason": category}
+            resp_headers = dict(diagnostic_headers)
+            resp_headers["X-Rate-Limit-Reason"] = category
             if retry_seconds is not None:
                 resp_headers["Retry-After"] = str(retry_seconds)
             return JSONResponse(status_code=429, content=err_payload, headers=resp_headers)

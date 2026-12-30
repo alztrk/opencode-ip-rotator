@@ -26,7 +26,7 @@ CATALOG_HEADERS = {
     "Authorization": "Bearer public",
     # Match the real client's User-Agent shape (opencode/<channel>/<version>/<name>);
     # generic/proxy UAs risk edge filtering on the catalog endpoint.
-    "User-Agent": f"opencode/latest/{os.environ.get('OPENCODE_CLIENT_VERSION', '2.5.1')}/cli",
+    "User-Agent": f"opencode/latest/{os.environ.get('OPENCODE_CLIENT_VERSION', '2.6.7')}/cli",
 }
 
 _discovered_models: List[Dict[str, Any]] = []

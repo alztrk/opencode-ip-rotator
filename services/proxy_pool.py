@@ -5,7 +5,7 @@ import socket
 import threading
 from typing import Dict, List, Optional
 
-from core.config import PROXY_LIST_FILE
+from core.config import PROXY_LIST_FILE, WARP_PROXY_PORT
 
 log = logging.getLogger("services.proxy_pool")
 _proxy_pool: List[str] = []
@@ -93,6 +93,23 @@ def _configured_fallback_proxy() -> Optional[str]:
     return WARP_PROXY_URL or None
 
 
+def _local_warp_proxy_url() -> Optional[str]:
+    """Find a WARP SOCKS listener sharing this network namespace.
+
+    Podman pods share localhost between containers. Docker Compose normally
+    uses the explicit ``warp-rotator:40001`` relay instead, but probing here
+    also supports a Podman pod without requiring a special container marker.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.3)
+            if sock.connect_ex(("127.0.0.1", WARP_PROXY_PORT)) == 0:
+                return f"socks5h://127.0.0.1:{WARP_PROXY_PORT}"
+    except OSError:
+        pass
+    return None
+
+
 def get_diagnostic_proxy() -> Optional[Dict[str, str]]:
     """Return the egress path without advancing the round-robin index.
 
@@ -109,17 +126,9 @@ def get_diagnostic_proxy() -> Optional[Dict[str, str]]:
     if proxy_url:
         return {"http": proxy_url, "https": proxy_url}
 
-    if not Path("/.dockerenv").exists():
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.settimeout(0.3)
-                if s.connect_ex(("127.0.0.1", 40000)) == 0:
-                    return {
-                        "http": "socks5h://127.0.0.1:40000",
-                        "https": "socks5h://127.0.0.1:40000",
-                    }
-        except Exception:
-            pass
+    local_warp_proxy = _local_warp_proxy_url()
+    if local_warp_proxy:
+        return {"http": local_warp_proxy, "https": local_warp_proxy}
     return None
 
 
@@ -136,17 +145,9 @@ def get_next_outbound_proxy() -> Optional[Dict[str, str]]:
     if custom_proxy:
         return {"http": custom_proxy, "https": custom_proxy}
 
-    if not Path("/.dockerenv").exists():
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.settimeout(0.3)
-                if s.connect_ex(("127.0.0.1", 40000)) == 0:
-                    return {
-                        "http": "socks5://127.0.0.1:40000",
-                        "https": "socks5://127.0.0.1:40000",
-                    }
-        except Exception:
-            pass
+    local_warp_proxy = _local_warp_proxy_url()
+    if local_warp_proxy:
+        return {"http": local_warp_proxy, "https": local_warp_proxy}
 
     log.warning(
         "No outbound proxy configured; upstream request will egress via the "

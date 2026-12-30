@@ -14,7 +14,7 @@ A modular, lightweight proxy server for OpenCode's free inference tier. It handl
 ## Features
 
 - **OpenAI & Anthropic Compatible:** Exposes `/v1/chat/completions`, `/v1/messages`, and `/v1/models` for OpenCode, Claude clients, Cursor, or standard SDKs.
-- **Protocol & TLS Compatibility:** Injects required OpenCode session headers, environment markers, and matches OpenSSL TLS 1.2 ciphers expected by upstream Cloudflare gates.
+- **Protocol & TLS Compatibility:** Injects required OpenCode session headers and environment markers, and selects a measured upstream TLS profile from the OpenCode client version.
 - **Dynamic Model Discovery:** Periodically checks OpenCode's catalog and automatically exposes all free models (including `big-pickle`) without manual configuration.
 - **IP Rotation & Proxy Pool:** Rotates egress IPs via Cloudflare WARP or through a custom proxy pool defined in `proxies.txt`.
 - **Verified Rotation:** A rotation is reported as successful only when the Cloudflare trace confirms `warp=on` *and* the public egress IP actually changed; unchanged IPs are recorded as failures.
@@ -100,6 +100,39 @@ curl http://127.0.0.1:8000/health/egress  # proxy egress is not direct
 Both return HTTP 503 with the failing scope when traffic would bypass WARP.
 This works on Windows Docker Desktop as long as the `warp-rotator` container
 receives `privileged: true` and `/dev/net/tun` (already configured above).
+
+#### Podman pods
+
+Build both images from the same checkout. Avoid `docker.io/library/...` for
+the proxy image; that refers to Docker Hub's official-image namespace:
+
+```bash
+podman build -f Dockerfile.warp -t localhost/opencode-ip-rotator-warp-rotator:latest .
+podman build -f Dockerfile.proxy -t localhost/opencode-ip-rotator-proxy-server:latest .
+```
+
+Containers in one Podman pod share a network namespace. Configure the proxy
+to use the WARP SOCKS listener on that shared loopback, and make it fail
+closed rather than silently using direct egress:
+
+```bash
+-e WARP_ROTATOR_URL=http://127.0.0.1:8001 \
+-e WARP_PROXY_URL=socks5h://127.0.0.1:40000 \
+-e CUSTOM_OUTBOUND_PROXY=socks5h://127.0.0.1:40000 \
+-e REQUIRE_OUTBOUND_PROXY=1
+```
+
+Mount the same `/app/data` volume into both containers so stream leases and
+metrics are shared; keep the Cloudflare registration volume mounted only in
+`warp-rotator`. Verify from the proxy container:
+
+```bash
+podman exec proxy-server curl -fsS http://127.0.0.1:8001/health/ready
+podman exec proxy-server curl -fsS http://127.0.0.1:8000/health/egress
+```
+
+`/v1/models` only lists models; it does not rotate the IP or switch models.
+Rotation happens on a quota 429 or an explicit `POST /rotate`.
 
 ### Method 2: Local Native Run (single command)
 
@@ -265,6 +298,18 @@ Requests rotate across the pool in round-robin order.
 | `ROTATE_ON_429` | `1` | Trigger egress IP rotation and retry once on an upstream 429 (`0` disables) |
 | `ROTATE_ON_429_COOLDOWN` | `30` | Minimum seconds between rotation triggers from upstream 429s |
 | `ROTATE_ON_429_FAILURE_COOLDOWN` | `300` | Backoff after a rotation that did not verify a new IP (avoids tearing down WARP repeatedly) |
+| `OPENCODE_CLIENT_VERSION` | auto (fallback: `2.6.7`) | Optional version override. When unset, the upstream request version is detected from `x-opencode-version` or an OpenCode `User-Agent`; the version selects the TLS profile |
+
+TLS profiles follow the tagged OpenCode runtime history: Go 1.24 through
+`v0.0.52`, Bun 1.2.x before `v0.15.0`, Bun 1.3.0–1.3.13 for
+`v0.15.0–v1.15.4`, Bun 1.3.14 for `v1.15.5–v1.19.3`, Bun 1.4.2 for
+`v2.0.0–v2.1.2`, and Bun 1.4.4 for `v1.19.4–v1.19.6` and `v2.1.3+`.
+Probes found two JA3s in the early Bun family: `50027c67…` (Bun 1.2.x,
+with padding) and `44f88fca…` (Bun 1.3.0–1.3.13, without padding). Both
+include ECH extension `65037`, which the custom `curl_cffi` profile cannot
+emit. The selector preserves the two version-specific variants and uses the
+closest supported no-ECH profiles; BoringSSL may auto-add padding when ECH is
+absent.
 
 ---
 

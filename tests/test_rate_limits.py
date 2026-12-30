@@ -81,6 +81,34 @@ class RateLimitClassificationTests(unittest.TestCase):
         result = upstream_status_response(Resp(), "big-pickle")
         self.assertEqual(result.status_code, 400)
 
+    def test_upstream_quota_response_preserves_safe_diagnostics(self):
+        class Resp:
+            status_code = 429
+            headers = {
+                "retry-after": "4352",
+                "cf-ray": "test-ray-IST",
+                "x-request-id": "test-request",
+                "content-type": "application/json",
+                "authorization": "must-not-forward",
+            }
+            text = ""
+            content = None
+
+            def json(self):
+                return {
+                    "error": {
+                        "type": "FreeUsageLimitError",
+                        "message": "Free usage limit reached.",
+                    }
+                }
+
+        result = upstream.upstream_status_response(Resp(), "big-pickle")
+        self.assertEqual(result.status_code, 429)
+        self.assertEqual(result.headers["cf-ray"], "test-ray-IST")
+        self.assertEqual(result.headers["x-request-id"], "test-request")
+        self.assertEqual(result.headers["retry-after"], "4352")
+        self.assertNotIn("authorization", result.headers)
+
     def test_retry_after_parsing_and_caps(self):
         from services.upstream import parse_retry_after
 
@@ -132,7 +160,7 @@ class RateLimitClassificationTests(unittest.TestCase):
         body = {"messages": [{"role": "user", "content": "hi"}]}
         free_tier.apply_free_request_shape(body, "chat")
         names = {t["function"]["name"] for t in body["tools"]}
-        self.assertEqual(names, {"bash", "shell", "glob", "grep", "read"})
+        self.assertEqual(names, {"shell", "glob", "grep", "read"})
 
     def test_missing_lease_table_does_not_block_rotation(self):
         # DBs created before active_flow_leases existed have no such table;

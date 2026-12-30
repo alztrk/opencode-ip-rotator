@@ -1,5 +1,6 @@
 import json
 import unittest
+from types import SimpleNamespace
 
 import services.upstream as free_tier
 
@@ -50,8 +51,10 @@ class HeaderTests(unittest.TestCase):
         headers = free_tier.opencode_free_headers("ses_0123456789ab" + "A" * 14)
         self.assertTrue(headers["User-Agent"].startswith("opencode/"))
         self.assertEqual(headers["Authorization"], "Bearer public")
-        self.assertEqual(headers["Accept"], "text/event-stream")
+        self.assertEqual(headers["Accept"], "*/*")
         self.assertEqual(headers["x-opencode-client"], "cli")
+        self.assertRegex(headers["b3"], r"^[0-9a-f]{32}-[0-9a-f]{16}-1-[0-9a-f]{16}$")
+        self.assertRegex(headers["traceparent"], r"^00-[0-9a-f]{32}-[0-9a-f]{16}-01$")
         for name in (
             "x-opencode-session",
             "x-opencode-session-id",
@@ -99,6 +102,82 @@ class HeaderTests(unittest.TestCase):
         headers = Headers({"x-opencode-session-id": session_id})
         self.assertEqual(free_tier.session_id_from_headers(headers), session_id)
 
+    def test_build_headers_preserves_opencode_trace_and_project_identity(self):
+        session_id = "ses_0123456789ab" + "A" * 14
+        trace_id = "ac716efd6125d39b33e9109fa16ff049"
+        span_id = "f0fc5335ca2b3ff8"
+        b3 = f"{trace_id}-{span_id}-1-7bd55d0dadd7246d"
+        traceparent = f"00-{trace_id}-{span_id}-01"
+
+        class Headers:
+            def __init__(self, values):
+                self._values = values
+
+            def get(self, name):
+                return self._values.get(name)
+
+        request = SimpleNamespace(
+            headers=Headers(
+                {
+                    "x-opencode-session": session_id,
+                    "x-opencode-session-id": session_id,
+                    "x-session-affinity": session_id,
+                    "x-session-id": session_id,
+                    "x-opencode-project": "a" * 40,
+                    "b3": b3,
+                    "traceparent": traceparent,
+                }
+            )
+        )
+        headers = free_tier.build_upstream_headers(request, "chat")
+
+        self.assertEqual(headers["b3"], b3)
+        self.assertEqual(headers["traceparent"], traceparent)
+        self.assertEqual(headers["x-opencode-project"], "a" * 40)
+        self.assertEqual(
+            list(headers),
+            [
+                "Authorization",
+                "Content-Type",
+                "User-Agent",
+                "b3",
+                "traceparent",
+                "x-opencode-client",
+                "x-opencode-project",
+                "x-opencode-session",
+                "x-opencode-session-id",
+                "x-session-affinity",
+                "x-session-id",
+                "Accept",
+            ],
+        )
+
+    def test_build_headers_rejects_malformed_project_header_values(self):
+        class Headers:
+            def __init__(self, values):
+                self._values = values
+
+            def get(self, name):
+                return self._values.get(name)
+
+        for value in (" project", "project ", "bad\x00project"):
+            with self.subTest(value=repr(value)):
+                request = SimpleNamespace(
+                    headers=Headers({"x-opencode-project": value})
+                )
+                headers = free_tier.build_upstream_headers(request, "chat")
+                self.assertEqual(headers["x-opencode-project"], "global")
+
+    def test_transport_headers_match_bun_fetch_http_defaults(self):
+        headers = free_tier._opencode_transport_headers(
+            free_tier.opencode_free_headers("ses_0123456789ab" + "A" * 14),
+            "https://opencode.ai/inference/openai/v1/chat/completions",
+        )
+        self.assertEqual(headers["Accept"], "*/*")
+        self.assertEqual(headers["Host"], "opencode.ai")
+        self.assertEqual(headers["Accept-Encoding"], "gzip, deflate, br, zstd")
+        self.assertEqual(headers["Connection"], "keep-alive")
+
 
 class ChatShapeTests(unittest.TestCase):
     def test_shape_adds_env_read_tool_and_streaming(self):
@@ -121,6 +200,7 @@ class ChatShapeTests(unittest.TestCase):
         )
         self.assertTrue(content.endswith("You are helpful."))
         self.assertTrue(body["stream"])
+        self.assertEqual(body["stream_options"], {"include_usage": True})
         self.assertEqual(body["tool_choice"], "none")
         names = [
             tool.get("function", {}).get("name") for tool in body["tools"]
@@ -132,6 +212,18 @@ class ChatShapeTests(unittest.TestCase):
         free_tier.apply_free_request_shape(body, "chat")
         free_tier.apply_free_request_shape(body, "chat")
         self.assertEqual(body["messages"][0]["content"].count("<env>"), 1)
+        self.assertEqual(body["stream_options"], {"include_usage": True})
+
+    def test_shape_forces_stream_usage_setting(self):
+        body = {
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream_options": {"include_usage": False, "custom": "keep"},
+        }
+        free_tier.apply_free_request_shape(body, "chat")
+        self.assertEqual(
+            body["stream_options"],
+            {"include_usage": True, "custom": "keep"},
+        )
 
     def test_shape_inserts_system_message_when_missing(self):
         body = {"messages": [{"role": "user", "content": "hi"}]}
@@ -151,7 +243,7 @@ class ChatShapeTests(unittest.TestCase):
         names = [
             tool.get("function", {}).get("name") for tool in body["tools"]
         ]
-        self.assertEqual(names, ["bash", "shell", "glob", "grep", "read"])
+        self.assertEqual(names, ["bash", "glob", "grep", "read"])
         self.assertEqual(body["tool_choice"], "auto")
 
     def test_existing_read_tool_is_not_duplicated(self):
@@ -166,8 +258,49 @@ class ChatShapeTests(unittest.TestCase):
             tool.get("function", {}).get("name") for tool in body["tools"]
         ]
         self.assertEqual(names.count("read"), 1)
-        # The upstream gate requires the full bash/glob/grep/read quartet.
-        self.assertEqual(set(names), {"bash", "shell", "glob", "grep", "read"})
+        # Use OpenCode 2.x's "shell" name and don't add an obsolete alias.
+        self.assertEqual(set(names), {"shell", "glob", "grep", "read"})
+
+    def test_opencode_v2_tool_manifest_is_left_unchanged(self):
+        names = [
+            "edit",
+            "glob",
+            "grep",
+            "question",
+            "read",
+            "shell",
+            "skill",
+            "subagent",
+            "webfetch",
+            "websearch",
+            "write",
+            "execute",
+        ]
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": f"Description for {name}",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+            for name in names
+        ]
+        content = "OpenCode prompt\n<env>\n  Working directory: /workspace\n</env>"
+        body = {
+            "messages": [{"role": "system", "content": content}],
+            "tools": tools,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "max_completion_tokens": 1000,
+        }
+
+        free_tier.apply_free_request_shape(body, "chat")
+
+        self.assertEqual(body["tools"], tools)
+        self.assertEqual(body["messages"][0]["content"], content)
+        self.assertEqual(body["stream_options"], {"include_usage": True})
 
     def test_real_workspace_is_used_without_compatibility_note(self):
         body = {"messages": [{"role": "system", "content": "prompt"}]}
@@ -207,7 +340,7 @@ class OtherEndpointShapeTests(unittest.TestCase):
         read_tools = [t for t in body["tools"] if t["name"] == "read"]
         self.assertEqual(len(read_tools), 1)
         self.assertIn("input_schema", read_tools[0])
-        self.assertEqual({t["name"] for t in body["tools"]}, {"bash", "shell", "glob", "grep", "read"})
+        self.assertEqual({t["name"] for t in body["tools"]}, {"shell", "glob", "grep", "read"})
         self.assertEqual(body["tool_choice"], {"type": "none"})
 
     def test_anthropic_list_system_gets_a_leading_env_block(self):
@@ -223,7 +356,7 @@ class OtherEndpointShapeTests(unittest.TestCase):
         self.assertTrue(body["instructions"].startswith("Today's date: "))
         self.assertIn("<env>", body["instructions"])
         self.assertTrue(body["stream"])
-        self.assertEqual({t["name"] for t in body["tools"]}, {"bash", "shell", "glob", "grep", "read"})
+        self.assertEqual({t["name"] for t in body["tools"]}, {"shell", "glob", "grep", "read"})
         self.assertEqual(body["tool_choice"], "none")
 
 
