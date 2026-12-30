@@ -25,6 +25,7 @@ TLS12_CIPHERS = (
 )
 
 # Operational settings
+HOST = os.environ.get("HOST") or "127.0.0.1"
 DEFAULT_DATA_DIR = (
     Path("/app/data")
     if Path("/.dockerenv").exists()

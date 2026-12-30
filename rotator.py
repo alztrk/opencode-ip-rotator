@@ -1,4 +1,5 @@
 import ctypes
+import hmac
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from urllib.request import Request, urlopen
 # -----------------------------------------------------------------------------
 # Configuration
 # -----------------------------------------------------------------------------
+HOST = os.environ.get("HOST") or "127.0.0.1"
 CHECK_ENDPOINT = os.environ.get("WARP_CHECK_ENDPOINT", "https://opencode.ai")
 CHECK_INTERVAL = int(os.environ.get("WARP_CHECK_INTERVAL", "15"))
 PERIODIC_ROTATION_INTERVAL = int(os.environ.get("WARP_ROTATION_INTERVAL", "300"))
@@ -72,7 +74,8 @@ def load_proxy_list(force: bool = False) -> None:
             if proxy_file.exists():
                 try:
                     mtime = proxy_file.stat().st_mtime
-                except OSError:
+                except OSError as exc:
+                    log.error("Failed to stat proxy file %s: %s", proxy_file, exc)
                     continue
                 current_mtimes[proxy_file] = mtime
                 if _last_proxy_mtimes.get(proxy_file) != mtime:
@@ -276,6 +279,13 @@ def _invalidate_warp_snapshot() -> None:
 # -----------------------------------------------------------------------------
 # Helpers
 # -----------------------------------------------------------------------------
+def _rotator_authorized(expected: str, provided: Optional[str]) -> bool:
+    """Constant-time token check; unset expected token means open access."""
+    if not expected:
+        return True
+    return hmac.compare_digest(expected.encode(), (provided or "").encode())
+
+
 def has_active_flow_leases() -> bool:
     """Read proxy-owned stream leases from the shared metrics database."""
     if not FLOW_LEASE_DB_PATH.exists():
@@ -618,14 +628,14 @@ def get_public_ip_via_proxy(proxy: Dict[str, str]) -> Optional[str]:
             ip = resp.json().get("ip")
             if ip:
                 return ip
-    except Exception:
-        pass
+    except Exception as exc:
+        log.error("Proxy IP lookup via ipify failed: %s", exc)
     try:
         resp = requests.get("https://ifconfig.me/ip", impersonate="chrome124", timeout=10, proxies=proxy)
         if resp.status_code == 200:
             return resp.text.strip() or None
-    except Exception:
-        pass
+    except Exception as exc:
+        log.error("Proxy IP lookup via ifconfig failed: %s", exc)
     return None
 
 
@@ -651,8 +661,8 @@ def get_ip_location(ip: str) -> Dict[str, str]:
                 "city": data.get("city", ""),
                 "flag": flag
             }
-    except Exception:
-        pass
+    except Exception as exc:
+        log.error("IP location lookup failed for %s: %s", ip, exc)
     return {"country": "Unknown", "countryCode": "UN", "flag": "🌐"}
 
 def is_admin() -> bool:
@@ -660,7 +670,8 @@ def is_admin() -> bool:
         return True
     try:
         return ctypes.windll.shell32.IsUserAnAdmin() != 0
-    except Exception:
+    except Exception as exc:
+        log.error("Admin privilege check failed: %s", exc)
         return False
 
 def elevate() -> None:
@@ -896,7 +907,7 @@ def rotate_warp(reason: str = "Triggered") -> bool:
                                     f"remote rotator returned unchanged IP {verified or 'unknown'}"
                                 )
                     except Exception as exc:
-                        log.debug("Remote rotator %s failed: %s", endpoint, exc)
+                        log.error("Remote rotator endpoint %s failed: %s", endpoint, exc)
 
             # Try proxy rotation as final fallback.
             log.warning("WARP and remote rotator unavailable. Attempting proxy rotation...")
@@ -1113,7 +1124,7 @@ def start_rotator_http_server():
             # If ROTATOR_TOKEN is configured, require it (the proxy sends it
             # as X-Rotator-Token). Unset = open, for trusted docker networks.
             expected = os.environ.get("ROTATOR_TOKEN", "").strip()
-            if expected and request.headers.get("x-rotator-token") != expected:
+            if not _rotator_authorized(expected, request.headers.get("x-rotator-token")):
                 return JSONResponse(status_code=403, content={"status": "forbidden"})
             success = rotate_warp(reason="Remote HTTP Dashboard Trigger")
             result = get_last_rotation()
@@ -1138,7 +1149,7 @@ def start_rotator_http_server():
             }
 
         _http_server_started = True
-        uvicorn.run(rotator_app, host="0.0.0.0", port=8001, log_level="warning")
+        uvicorn.run(rotator_app, host=HOST, port=8001, log_level="warning")
     except Exception as e:
         log.error(f"Failed to start rotator HTTP listener: {e}")
 

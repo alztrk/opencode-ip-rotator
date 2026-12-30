@@ -38,7 +38,8 @@ def load_proxy_list(force: bool = False) -> None:
             if p_file.exists():
                 try:
                     mtime = p_file.stat().st_mtime
-                except OSError:
+                except OSError as exc:
+                    log.error("Error stating proxy file %s: %s", p_file, exc)
                     continue
                 current_mtimes[p_file] = mtime
                 if _last_proxy_mtimes.get(p_file) != mtime:

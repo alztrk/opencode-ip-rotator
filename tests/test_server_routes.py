@@ -1,7 +1,13 @@
+import asyncio
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import Request
+
+from routes import system as system_routes
+from routes.chat import _read_payload
 from server import app
 
 
@@ -156,3 +162,157 @@ class RouteTests(unittest.TestCase):
         self.assertFalse(data["network"]["direct_egress_detected"])
 
 
+class PayloadLimitTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(app)
+
+    def test_oversized_content_length_rejected(self):
+        resp = self.client.post(
+            "/v1/chat/completions",
+            content=b"x" * 2_000_001,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(resp.status_code, 413)
+
+    def test_chunked_body_over_limit_rejected(self):
+        chunks = (b"x" * 1000 for _ in range(2100))
+        resp = self.client.post(
+            "/v1/chat/completions",
+            content=chunks,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(resp.status_code, 413)
+
+    def test_malformed_content_length_rejected(self):
+        async def receive():
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        scope = {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/chat/completions",
+            "raw_path": b"/v1/chat/completions",
+            "query_string": b"",
+            "headers": [
+                (b"content-length", b"abc"),
+                (b"content-type", b"application/json"),
+            ],
+            "server": ("testserver", 80),
+            "client": ("testclient", 50000),
+        }
+        request = Request(scope, receive)
+        with self.assertRaises(HTTPException) as ctx:
+            asyncio.run(_read_payload(request))
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_valid_json_still_accepted(self):
+        with patch(
+            "routes.chat.forward_upstream_request",
+            new=AsyncMock(return_value={"ok": True}),
+        ):
+            resp = self.client.post(
+                "/v1/chat/completions",
+                json={"model": "big-pickle", "messages": []},
+            )
+        self.assertEqual(resp.status_code, 200)
+
+
+class DiagnosticsCacheTests(unittest.TestCase):
+    def setUp(self):
+        system_routes._diagnostics_cache.update({"at": 0.0, "clock": None, "data": None})
+
+    def tearDown(self):
+        system_routes._diagnostics_cache.update({"at": 0.0, "clock": None, "data": None})
+
+    def test_lookup_cached_within_ttl(self):
+        with (
+            patch(
+                "routes.system._collect_network_diagnostics",
+                return_value={"probe": 1},
+            ) as collect_mock,
+            patch(
+                "routes.system._cache_clock",
+                side_effect=[
+                    (1000.0, "boottime"),
+                    (1000.0, "boottime"),
+                    (1005.0, "boottime"),
+                ],
+            ),
+        ):
+            first = system_routes._get_network_diagnostics()
+            second = system_routes._get_network_diagnostics()
+
+        self.assertEqual(first, {"probe": 1})
+        self.assertEqual(second, first)
+        self.assertEqual(collect_mock.call_count, 1)
+
+    def test_lookup_refreshed_after_ttl(self):
+        with (
+            patch(
+                "routes.system._collect_network_diagnostics",
+                side_effect=[{"probe": 1}, {"probe": 2}],
+            ) as collect_mock,
+            patch(
+                "routes.system._cache_clock",
+                side_effect=[
+                    (1000.0, "boottime"),
+                    (1000.0, "boottime"),
+                    (1009.0, "boottime"),
+                    (1011.0, "boottime"),
+                    (1011.0, "boottime"),
+                ],
+            ),
+        ):
+            system_routes._get_network_diagnostics()
+            cached = system_routes._get_network_diagnostics()
+            refreshed = system_routes._get_network_diagnostics()
+
+        self.assertEqual(cached, {"probe": 1})
+        self.assertEqual(refreshed, {"probe": 2})
+        self.assertEqual(collect_mock.call_count, 2)
+
+    def test_clock_source_change_invalidates_cache(self):
+        with (
+            patch(
+                "routes.system._collect_network_diagnostics",
+                side_effect=[{"probe": 1}, {"probe": 2}],
+            ) as collect_mock,
+            patch(
+                "routes.system._cache_clock",
+                side_effect=[
+                    (1000.0, "boottime"),
+                    (1000.0, "boottime"),
+                    (500.0, "monotonic"),
+                    (500.0, "monotonic"),
+                ],
+            ),
+        ):
+            system_routes._get_network_diagnostics()
+            refreshed = system_routes._get_network_diagnostics()
+
+        self.assertEqual(refreshed, {"probe": 2})
+        self.assertEqual(collect_mock.call_count, 2)
+
+    def test_clock_rollback_does_not_keep_cache_fresh(self):
+        with (
+            patch(
+                "routes.system._collect_network_diagnostics",
+                side_effect=[{"probe": 1}, {"probe": 2}],
+            ) as collect_mock,
+            patch(
+                "routes.system._cache_clock",
+                side_effect=[
+                    (1000.0, "monotonic"),
+                    (1000.0, "monotonic"),
+                    (900.0, "monotonic"),
+                    (900.0, "monotonic"),
+                ],
+            ),
+        ):
+            system_routes._get_network_diagnostics()
+            refreshed = system_routes._get_network_diagnostics()
+
+        self.assertEqual(refreshed, {"probe": 2})
+        self.assertEqual(collect_mock.call_count, 2)

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import threading
 import time
@@ -20,12 +21,23 @@ from rotator import get_cloudflare_trace, get_ip_location, get_public_ip
 from services.discovery import get_discovered_models
 from services.proxy_pool import get_diagnostic_proxy, proxy_pool_size
 
+log = logging.getLogger("routes.system")
 router = APIRouter()
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent.parent / "templates"))
 
 DIAGNOSTICS_TTL = float(os.environ.get("DIAGNOSTICS_CACHE_TTL", "10"))
-_diagnostics_cache: Dict[str, Any] = {"at": 0.0, "data": None}
+_diagnostics_cache: Dict[str, Any] = {"at": 0.0, "clock": None, "data": None}
 _diagnostics_lock = threading.Lock()
+
+
+def _cache_clock() -> tuple[float, str]:
+    """Return a monotonic cache clock, including suspend time where available."""
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        try:
+            return time.clock_gettime(time.CLOCK_BOOTTIME), "boottime"
+        except (OSError, ValueError) as exc:
+            log.warning("CLOCK_BOOTTIME unavailable; falling back to monotonic: %s", exc)
+    return time.monotonic(), "monotonic"
 
 
 def _get_warp_status() -> Dict[str, Any] | None:
@@ -36,7 +48,8 @@ def _get_warp_status() -> Dict[str, Any] | None:
         )
         with urlopen(request, timeout=5) as response:
             payload = json.loads(response.read().decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        log.error("WARP status lookup from %s failed: %s", WARP_ROTATOR_URL, exc)
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -133,13 +146,15 @@ def _collect_network_diagnostics() -> Dict[str, Any]:
 
 
 def _get_network_diagnostics(force: bool = False) -> Dict[str, Any]:
-    now = time.time()
+    now, clock = _cache_clock()
     with _diagnostics_lock:
         cached = _diagnostics_cache.get("data")
+        age = now - float(_diagnostics_cache.get("at") or 0)
         if (
             not force
             and cached is not None
-            and now - float(_diagnostics_cache.get("at") or 0) < DIAGNOSTICS_TTL
+            and _diagnostics_cache.get("clock") == clock
+            and 0 <= age < DIAGNOSTICS_TTL
         ):
             return cached
 
@@ -168,8 +183,10 @@ def _get_network_diagnostics(force: bool = False) -> Dict[str, Any]:
             "error": str(exc),
         }
 
+    cached_at, cache_clock = _cache_clock()
     with _diagnostics_lock:
-        _diagnostics_cache["at"] = time.time()
+        _diagnostics_cache["at"] = cached_at
+        _diagnostics_cache["clock"] = cache_clock
         _diagnostics_cache["data"] = data
     return data
 

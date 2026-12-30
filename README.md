@@ -247,11 +247,14 @@ Or configure it as an Anthropic provider:
 
 If you have residential or datacenter proxies, you can route upstream requests through them:
 
-1. Add your proxies to `proxies.txt` (one per line):
+1. Add your proxies to `data/proxies.txt` (one per line; override path with `PROXY_LIST_FILE`):
    ```text
    http://username:password@proxy1.example.com:8080
    socks5://proxy2.example.com:1080
    ```
+
+   A root-level `proxies.txt` is also read as a fallback when running natively.
+   This fallback does not work inside Docker: the proxy container mounts only `./data`.
 
 2. Or set the `PROXY_LIST` environment variable:
    ```bash
@@ -259,6 +262,9 @@ If you have residential or datacenter proxies, you can route upstream requests t
    ```
 
 Requests rotate across the pool in round-robin order.
+The default file is `data/proxies.txt` (override it with `PROXY_LIST_FILE`).
+Native runs also read a root-level `proxies.txt` as a fallback; Docker only
+mounts `./data`, so put Docker proxy lists in `data/proxies.txt`.
 
 ---
 
@@ -280,24 +286,46 @@ Requests rotate across the pool in round-robin order.
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `PORT` | `8000` | Port for the proxy server |
+| `OPENCODE_ZEN_TARGET_BASE` | `https://opencode.ai/inference/openai/v1` | OpenAI-compatible upstream base URL |
+| `OPENCODE_ANTHROPIC_URL` | `https://opencode.ai/inference/anthropic/v1/messages` | Anthropic-compatible upstream URL |
+| `OPENCODE_MODELS_URL` | `https://opencode.ai/inference/v1/models` | Free-model catalog URL |
+| `OPENCODE_CLIENT_NAME` | `cli` | Client identity name sent upstream |
+| `OPENCODE_CLIENT_VERSION` | `2.5.1` | Client version sent upstream |
+| `OPENCODE_CLIENT_CHANNEL` | `latest` | Client release channel sent upstream |
+| `OPENCODE_FREE_WORKSPACE` | `/workspace` | Workspace marker injected into free-tier requests |
 | `DEFAULT_MODEL` | `big-pickle` | Fallback model if omitted by the client |
+| `OPENCODE_DEFAULT_MODEL` | `""` | Non-empty value overrides `DEFAULT_MODEL` |
 | `MODEL_DISCOVERY_INTERVAL` | `300` | Interval in seconds to refresh free models |
 | `STREAM_TIMEOUT` | `600` | Maximum timeout for upstream streaming requests |
+| `STREAM_READ_WORKERS` | `8` | Thread pool size for streaming reads |
+| `HOST` | `127.0.0.1` | Bind address for the proxy and rotator HTTP endpoints |
+| `PORT` | `8000` | Port for the proxy server |
+| `LOG_LEVEL` | `INFO` | Proxy server log level |
+| `CORS_ALLOW_ORIGINS` | `""` | Comma-separated browser origins; empty disables cross-origin access |
+| `METRICS_DB_PATH` | `data/metrics.db` | SQLite metrics DB path (Docker: `/app/data/metrics.db`) |
 | `PROXY_LIST_FILE` | `data/proxies.txt` | Path to custom proxy pool file |
+| `PROXY_LIST` | `""` | Comma-separated proxy URLs; read alongside proxy files |
 | `CUSTOM_OUTBOUND_PROXY` | `""` | Single static outbound proxy URL |
 | `WARP_ROTATOR_URL` | `http://warp-rotator:8001` | Internal URL for the WARP rotator control API (not an egress route) |
 | `WARP_PROXY_URL` | `""` | SOCKS5 URL of the WARP listener (Docker Compose sets `socks5h://warp-rotator:40001`) |
 | `WARP_PROXY_PORT` | `40000` | Loopback SOCKS5 port used by `warp-cli mode proxy` |
+| `WARP_CHECK_ENDPOINT` | `https://opencode.ai` | Connectivity check URL through WARP |
+| `WARP_CHECK_INTERVAL` | `15` | Seconds between WARP health checks |
 | `WARP_ROTATION_INTERVAL` | `300` (Compose: `0`) | Periodic rotation seconds; `0` disables it. Compose disables periodic churn and rotates on demand instead |
+| `WARP_RETRY_DELAY` | `3` | Base retry delay in seconds for WARP operations |
+| `WARP_MAX_RETRIES` | `5` | Maximum retries for WARP operations |
 | `WARP_REGISTRATION_ATTEMPTS` | `6` | Retries for `warp-cli registration new` after a transient Cloudflare API failure |
 | `WARP_ROTATION_ATTEMPTS` | `2` | Fresh-registration attempts per rotation; each attempt briefly reconnects the tunnel |
 | `WARP_REQUIRE_IP_CHANGE` | `1` | Only report a rotation as successful when the verified egress IP changed |
 | `REQUIRE_OUTBOUND_PROXY` | `0` (Compose: `1`) | Fail closed with HTTP 502 instead of direct egress when no outbound proxy exists |
-| `CUSTOM_OUTBOUND_PROXY` | `""` | Single static outbound proxy; used when `proxies.txt` / `PROXY_LIST` is empty |
 | `ROTATE_ON_429` | `1` | Trigger egress IP rotation and retry once on an upstream 429 (`0` disables) |
 | `ROTATE_ON_429_COOLDOWN` | `30` | Minimum seconds between rotation triggers from upstream 429s |
 | `ROTATE_ON_429_FAILURE_COOLDOWN` | `300` | Backoff after a rotation that did not verify a new IP (avoids tearing down WARP repeatedly) |
+| `AUTO_RECYCLE_THRESHOLD` | `50` | Successful rotations before the counter resets and a warning is logged; does not recycle the container |
+| `LOG_FORMAT` | `text` | Rotator log format (`text` or `json`) |
+| `ROTATOR_TOKEN` | `""` | Shared secret for the rotator control endpoint; empty leaves it open, so configure a strong token in production |
+| `LIMIT_WATCHDOG_INTERVAL` | `3` | Seconds between rate-limit counter polls in `main.py` |
+| `PROXY_URL` | `http://127.0.0.1:8000` | Target URL for the `test.py` smoke test |
 | `OPENCODE_CLIENT_VERSION` | auto (fallback: `2.6.7`) | Optional version override. When unset, the upstream request version is detected from `x-opencode-version` or an OpenCode `User-Agent`; the version selects the TLS profile |
 
 TLS profiles follow the tagged OpenCode runtime history: Go 1.24 through
@@ -356,13 +384,27 @@ the shared database safely.
 * Network failures return `upstream_connect_error` / HTTP 502, separate from
   quota errors.
 
+Native runs bind `127.0.0.1` by default; set `HOST=0.0.0.0` for LAN access.
+
+---
+
+## External IP & Geo Lookups (Privacy)
+
+Public IP and location display performs outbound requests to third-party services:
+
+- Public IP lookup: `api.ipify.org` (ipify), `ifconfig.me`, `api4.my-ip.io`, `httpbin.org/ip`
+- IP geolocation: `ip-api.com` (country, city, and flag for the displayed IP)
+
+These hosts receive the queried IP address (the proxy's public egress IP, or a proxy IP) and may log requests. They are contacted when IP/location data is fetched (for example by the dashboard and `/metrics`). Disable or firewall these lookups if you do not want IP information sent to third parties.
+
 ---
 
 ## Testing
 
-Run unit and integration tests:
+Install test dependencies, then run unit and integration tests:
 
 ```bash
+pip install -r requirements.txt pytest httpx
 pytest
 ```
 

@@ -38,10 +38,10 @@ import os
 import signal
 import sys
 import threading
-import time
 
 import uvicorn
 
+from core.config import HOST
 from server import app
 from rotator import (
     rotate_warp,
@@ -119,8 +119,20 @@ def limit_watchdog(stop_event: threading.Event) -> None:
 
 
 def run_proxy_server() -> None:
-    log.info("Starting FastAPI proxy server on 0.0.0.0:%d", PORT)
-    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="warning")
+    log.info("Starting FastAPI proxy server on %s:%d", HOST, PORT)
+    uvicorn.run(app, host=HOST, port=PORT, log_level="warning")
+
+
+def run_proxy_server_thread(
+    stop_event: threading.Event, failure_event: threading.Event | None = None
+) -> None:
+    try:
+        run_proxy_server()
+    except (Exception, SystemExit) as exc:
+        log.error("FastAPI proxy server failed: %s", exc)
+        if failure_event is not None:
+            failure_event.set()
+        stop_event.set()
 
 
 def main() -> None:
@@ -139,12 +151,11 @@ def main() -> None:
     )
 
     stop_event = threading.Event()
+    proxy_failure = threading.Event()
 
     def _handle_signal(signum, frame):
         log.warning("Received signal %s, shutting down...", signum)
         stop_event.set()
-        _cleanup_warp()
-        sys.exit(0)
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
@@ -174,7 +185,8 @@ def main() -> None:
             name="opencode-limit-watchdog",
         ),
         threading.Thread(
-            target=run_proxy_server,
+            target=run_proxy_server_thread,
+            args=(stop_event, proxy_failure),
             daemon=True,
             name="fastapi-proxy",
         ),
@@ -184,12 +196,15 @@ def main() -> None:
         thread.start()
 
     try:
-        while True:
-            time.sleep(1)
+        while not stop_event.wait(1):
+            pass
     except KeyboardInterrupt:
         log.info("Shutting down OpenCode IP Rotator & Proxy Server...")
+    finally:
         stop_event.set()
         _cleanup_warp()
+    if proxy_failure.is_set():
+        sys.exit(1)
 
 
 if __name__ == "__main__":

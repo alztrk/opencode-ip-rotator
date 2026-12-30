@@ -27,10 +27,17 @@ async def _read_payload(raw_request: Request):
         try:
             if int(content_length) > MAX_BODY_BYTES:
                 raise HTTPException(status_code=413, detail="Request body too large")
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail="Invalid Content-Length header"
+            ) from exc
+    body = bytearray()
+    async for chunk in raw_request.stream():
+        body.extend(chunk)
+        if len(body) > MAX_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="Request body too large")
     try:
-        payload = await raw_request.json()
+        payload = json.loads(bytes(body))
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise HTTPException(
             status_code=400, detail="Request body must contain valid JSON"
